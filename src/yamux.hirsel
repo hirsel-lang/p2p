@@ -1,0 +1,417 @@
+pub const PROTOCOL: String = "/yamux/1.0.0"
+
+pub const WINDOW: u64 = 262144
+
+pub const QUANTUM: u64 = 16384
+
+const CONTROLS: u64 = 64
+
+const SYN: u16 = 1
+
+const ACK: u16 = 2
+
+const FIN: u16 = 4
+
+const RST: u16 = 8
+
+pub type Error: key =
+    Limit
+    | Blocked
+    | Closed
+    | Protocol
+    | Truncated
+    | Reset(u32)
+    | Uncertain
+    | Unknown
+    | Transport
+    | Remote(u32)
+
+type Header {
+    kind: u8,
+    flags: u16,
+    id: u32,
+    value: u32,
+}
+
+type Stream {
+    id: u32,
+    inbound: bool,
+    pending: bool,
+    rx: Bytes,
+    head: u64,
+    buffered: u64,
+    credit: u64,
+    consumed: u64,
+    remote_fin: bool,
+    tx: Bytes,
+    available: u64,
+    dispatched: bool,
+    closing: bool,
+    local_fin: bool,
+    reset: Option[u32],
+}
+
+pub opaque type Connection {
+    client: bool,
+    slots: u64,
+    pending_max: u64,
+    streams: List[Stream],
+    local_next: u64,
+    remote_last: u32,
+    turn: u64,
+    control: Deque[Header],
+    header: Bytes,
+    receiving: u32,
+    left: u64,
+    fin: bool,
+    sent_away: bool,
+    received_away: bool,
+    dead: bool,
+    failure: bool,
+    waiting: Option[u32],
+    pong: Option[u32],
+}
+
+fn storage(n: u64) -> u64 {
+    option.unwrap(charge.seq(1, n))
+}
+
+fn fixed() -> u64 {
+    option.unwrap(charge.seq(bytes[Option[Header]], CONTROLS)) + storage(12) + storage(12 + QUANTUM)
+}
+
+pub fn reservation(count: u64) -> Result[u64, Error] {
+    if count > 256 {
+        return Error(Limit)
+    }
+    Ok(
+        fixed()
+            + option.unwrap(charge.seq(bytes[Stream], count))
+            + count * (storage(WINDOW) + storage(QUANTUM)),
+    )
+}
+
+pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Error] {
+    let mut slots = 0u64
+    while slots < 256 && reservation(slots + 1)? <= budget {
+        slots += 1
+    }
+    if slots == 0 || pending_max == 0 || pending_max > 256 {
+        return Error(Limit)
+    }
+    Ok(Connection(
+        client: client,
+        slots: slots,
+        pending_max: pending_max,
+        streams: list.with_capacity(slots),
+        local_next: if client {
+            1
+        } else {
+            2
+        },
+        remote_last: 0,
+        turn: 0,
+        control: deque.with_capacity(CONTROLS),
+        header: list.with_capacity(12),
+        receiving: 0,
+        left: 0,
+        fin: false,
+        sent_away: false,
+        received_away: false,
+        dead: false,
+        failure: false,
+        waiting: None,
+        pong: None,
+    ))
+}
+
+pub fn capacity(c: Connection) -> u64 {
+    c.slots
+}
+
+pub fn active(c: Connection) -> u64 {
+    list.len(c.streams)
+}
+
+pub fn draining(c: Connection) -> bool {
+    c.sent_away || c.received_away || c.dead
+}
+
+pub fn pending(c: Connection, inbound: bool) -> u64 {
+    let mut count = 0u64
+    for s in c.streams {
+        if s.pending && s.inbound == inbound {
+            count += 1
+        }
+    }
+    count
+}
+
+fn add(mut c: Connection, id: u32, inbound: bool) {
+    list.push(
+        mut c.streams,
+        Stream(
+            id: id,
+            inbound: inbound,
+            pending: true,
+            rx: [],
+            head: 0,
+            buffered: 0,
+            credit: WINDOW,
+            consumed: 0,
+            remote_fin: false,
+            tx: [],
+            available: WINDOW,
+            dispatched: false,
+            closing: false,
+            local_fin: false,
+            reset: None,
+        ),
+    )
+}
+
+fn find(c: Connection, id: u32) -> Result[u64, Error] {
+    for i in 0u64 .. active(c) {
+        if c.streams[i].id == id {
+            return Ok(i)
+        }
+    }
+    Error(Unknown)
+}
+
+fn remove(mut c: Connection, i: u64) {
+    let last = active(c) - 1
+    if i != last {
+        list.swap(mut c.streams, i, last)
+    }
+    let _ = list.pop(mut c.streams)
+}
+
+fn abandoned(c: Connection, i: u64) -> bool {
+    c.received_away && c.streams[i].pending && !c.streams[i].inbound
+}
+
+fn ready(c: Connection, id: u32) -> Result[u64, Error] {
+    let i = find(c, id)?
+    if (c.dead || abandoned(c, i)) && c.streams[i].dispatched {
+        return Error(Uncertain)
+    }
+    if let Some(code) = c.streams[i].reset {
+        return Error(Reset(code))
+    }
+    if c.dead || abandoned(c, i) {
+        return Error(Closed)
+    }
+    if c.streams[i].inbound && c.streams[i].pending {
+        return Error(Blocked)
+    }
+    Ok(i)
+}
+
+fn enqueue(mut c: Connection, kind: u8, flags: u16, id: u32, value: u32) -> Result[(), Error] {
+    if c.dead {
+        return Error(Closed)
+    }
+    if deque.len(c.control) == CONTROLS {
+        return Error(Blocked)
+    }
+    deque.push_back(mut c.control, Header(kind: kind, flags: flags, id: id, value: value))
+    Ok(())
+}
+
+pub fn open_stream(mut c: Connection) -> Result[u32, Error] {
+    if draining(c) {
+        return Error(Closed)
+    }
+    if active(c) == c.slots || c.local_next > 0xffffffff {
+        return Error(Limit)
+    }
+    if pending(c, false) == c.pending_max {
+        return Error(Blocked)
+    }
+    let id: u32 = int.narrow(c.local_next)
+    enqueue(mut c, 1, SYN, id, 0)?
+    c.local_next += 2
+    add(mut c, id, false)
+    Ok(id)
+}
+
+pub fn accept_stream(mut c: Connection) -> Result[u32, Error] {
+    if c.dead {
+        return Error(Closed)
+    }
+    let mut next = 0u32
+    for s in c.streams {
+        if s.inbound && s.pending && (next == 0 || next > s.id) {
+            next = s.id
+        }
+    }
+    if next == 0 {
+        return Error(Blocked)
+    }
+    let i = find(c, next)?
+    enqueue(mut c, 1, ACK, next, 0)?
+    c.streams[i].pending = false
+    Ok(next)
+}
+
+pub fn send(mut c: Connection, id: u32, data: Bytes) -> Result[u64, Error] {
+    let i = ready(c, id)?
+    if c.streams[i].closing {
+        return Error(Closed)
+    }
+    let room = QUANTUM - list.len(c.streams[i].tx)
+    let n = std.order.min(std.order.min(room, c.streams[i].available), list.len(data))
+    if n == 0 {
+        if list.is_empty(data) {
+            return Ok(0)
+        }
+        return Error(Blocked)
+    }
+    if list.capacity(c.streams[i].tx) == 0 {
+        c.streams[i].tx = list.with_capacity(QUANTUM)
+    }
+    list.append(mut c.streams[i].tx, list.slice(data, 0, n))
+    c.streams[i].available -= n
+    Ok(n)
+}
+
+pub fn close(mut c: Connection, id: u32) -> Result[(), Error] {
+    let i = ready(c, id)?
+    c.streams[i].closing = true
+    Ok(())
+}
+
+pub fn reset(mut c: Connection, id: u32, code: u32) -> Result[(), Error] {
+    let i = find(c, id)?
+    if let Some(reason) = c.streams[i].reset {
+        return Error(Reset(reason))
+    }
+    enqueue(mut c, 1, RST, id, code)?
+    remove(mut c, i)
+    Ok(())
+}
+
+pub fn release(mut c: Connection, id: u32) -> Result[(), Error] {
+    let i = find(c, id)?
+    {
+        let s = c.streams[i]
+        if !c.dead
+            && !abandoned(c, i)
+            && s.reset == None
+            && !(s.local_fin && s.remote_fin && s.buffered == 0) {
+            return Error(Blocked)
+        }
+    }
+    remove(mut c, i)
+    Ok(())
+}
+
+pub fn go_away(mut c: Connection) -> Result[(), Error] {
+    if !c.sent_away {
+        enqueue(mut c, 3, 0, 0, 0)?
+        c.sent_away = true
+    }
+    Ok(())
+}
+
+pub fn ping(mut c: Connection, value: u32) -> Result[(), Error] {
+    if c.waiting != None || c.pong != None {
+        return Error(Blocked)
+    }
+    enqueue(mut c, 2, SYN, 0, value)?
+    c.waiting = Some(value)
+    Ok(())
+}
+
+pub fn take_pong(mut c: Connection) -> Option[u32] {
+    replace(mut c.pong, None)
+}
+
+fn packet(kind: u8, flags: u16, id: u32, value: u32, data: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(12 + list.len(data))
+    list.push(mut out, 0)
+    list.push(mut out, kind)
+    list.put_word_be(mut out, flags)
+    list.put_word_be(mut out, id)
+    list.put_word_be(mut out, value)
+    list.append(mut out, data)
+    take out
+}
+
+pub fn poll_output(mut c: Connection) -> Option[Bytes] {
+    if c.failure {
+        c.failure = false
+        return Some(packet(3, 0, 0, 1, []))
+    }
+    if c.dead {
+        return None
+    }
+    while let Some(h) = deque.pop_front(mut c.control) {
+        if c.received_away && h.kind == 1 && h.flags == SYN {
+            continue
+        }
+        return Some(packet(h.kind, h.flags, h.id, h.value, []))
+    }
+    let count = active(c)
+    for k in 0u64 .. count {
+        let i = (c.turn + k) % count
+        let delta = c.streams[i].consumed
+        if delta > 0 && !abandoned(c, i) && !c.streams[i].remote_fin && c.streams[i].reset == None {
+            c.streams[i].consumed = 0
+            c.streams[i].credit += delta
+            c.turn = i + 1
+            return Some(packet(1, 0, c.streams[i].id, int.narrow(delta), []))
+        }
+    }
+    for k in 0u64 .. count {
+        let i = (c.turn + k) % count
+        let n = list.len(c.streams[i].tx)
+        let fin = c.streams[i].closing
+        if abandoned(c, i)
+            || c.streams[i].reset != None
+            || c.streams[i].local_fin
+            || (n == 0 && !fin) {
+            continue
+        }
+        let out = packet(
+            0,
+            if fin {
+                FIN
+            } else {
+                0
+            },
+            c.streams[i].id,
+            int.narrow(n),
+            c.streams[i].tx,
+        )
+        list.clear(mut c.streams[i].tx)
+        if n > 0 {
+            c.streams[i].dispatched = true
+        }
+        c.streams[i].local_fin = fin
+        c.turn = i + 1
+        return Some(take out)
+    }
+    None
+}
+
+pub fn uncertain(c: Connection, id: u32) -> bool {
+    let Ok(i) = find(c, id) else {
+        return false
+    }
+    c.streams[i].dispatched && (c.dead || c.streams[i].reset != None || abandoned(c, i))
+}
+
+pub fn disconnect(mut c: Connection) -> Result[(), Error] {
+    c.dead = true
+    for s in c.streams {
+        if s.dispatched {
+            return Error(Uncertain)
+        }
+    }
+    if c.left > 0 || !list.is_empty(c.header) {
+        return Error(Truncated)
+    }
+    Ok(())
+}

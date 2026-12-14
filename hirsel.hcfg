@@ -1,0 +1,33 @@
+pkg_v1.Package(
+    name: "hirsel.ai/p2p",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("Peer addressing, negotiation, Yamux streams and Noise wire formats."),
+    charge: ChargeV1,
+    sources: [
+        ("src/multiformats.hirsel", "multiformats"),
+        ("src/peer_id.hirsel", "peer_id"),
+        ("src/address.hirsel", "multiformats"),
+        ("src/wire.hirsel", "wire"),
+        ("src/multistream.hirsel", "multistream"),
+        ("src/ping.hirsel", "ping"),
+        ("src/noise_wire.hirsel", "noise_wire"),
+        ("src/identify.hirsel", "identify"),
+        ("src/yamux.hirsel", "yamux"),
+        ("src/receive.hirsel", "yamux"),
+        ("src/tcp.hirsel", "tcp"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    tests: Some(Tests(
+        sources: [
+            ("tests/vectors.hirsel", "vectors"),
+            ("tests/streams.hirsel", "streams"),
+            ("tests/driver.hirsel", "driver"),
+        ],
+        root_limit: Some(16777216),
+        grants: [Tasks],
+        runs: [],
+    )),
+)

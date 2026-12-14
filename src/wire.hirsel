@@ -1,0 +1,148 @@
+pub type Error: key = Malformed | TooLarge | Truncated | WrongPeer | NoCommonProtocol
+
+pub type Format: key = Token | Identify | Noise | Ping
+
+pub opaque type Reader {
+    format: Format,
+    data: Bytes,
+    needed: u64,
+    failed: bool,
+}
+
+pub fn reader(format: Format) -> Reader {
+    Reader(
+        format: format,
+        data: [],
+        needed: if format == Ping {
+            32
+        } else {
+            0
+        },
+        failed: false,
+    )
+}
+
+pub fn finish(r: Reader) -> Result[(), Error] {
+    if r.failed {
+        return Error(Malformed)
+    }
+    if !list.is_empty(r.data) || (r.needed != 0 && r.format != Ping) {
+        return Error(Truncated)
+    }
+    Ok(())
+}
+
+pub fn feed(mut r: Reader, data: Bytes, mut at: u64) -> Result[Option[Bytes], Error] {
+    if r.failed || at > list.len(data) {
+        return Error(Malformed)
+    }
+    while r.needed == 0 {
+        if at == list.len(data) {
+            return Ok(None)
+        }
+        let b = data[at]
+        list.push(mut r.data, b)
+        at += 1
+        if r.format == Noise {
+            if list.len(r.data) < 2 {
+                continue
+            }
+            let n: u16 = list.word_be(r.data, 0)
+            r.needed = int.widen(n)
+        } else {
+            if b >= 128 && list.len(r.data) < 2 {
+                continue
+            }
+            let mut start = 0u64
+            let Ok(n) = multiformats.read_varint(r.data, mut start) else {
+                r.failed = true
+                return Error(Malformed)
+            }
+            if n > 4096 || (r.format == Token && n > 1024) {
+                r.failed = true
+                return Error(TooLarge)
+            }
+            r.needed = n
+        }
+        list.clear(mut r.data)
+        if r.needed == 0 {
+            if r.format == Identify {
+                return Ok(Some([]))
+            }
+            r.failed = true
+            return Error(Malformed)
+        }
+    }
+    let count = std.order.min(r.needed - list.len(r.data), list.len(data) - at)
+    list.append(mut r.data, list.slice(data, at, at + count))
+    at += count
+    if list.len(r.data) < r.needed {
+        return Ok(None)
+    }
+    let body = replace(mut r.data, [])
+    r.needed = if r.format == Ping {
+        32
+    } else {
+        0
+    }
+    Ok(Some(take body))
+}
+
+pkg fn put(mut out: Bytes, field: u8, value: Bytes, limit: u64) -> Result[(), Error] {
+    if list.len(value) > limit || list.len(out) + list.len(value) > limit {
+        return Error(TooLarge)
+    }
+    list.push(mut out, (field << 3) | 2)
+    bytebuf.append_uleb(mut out, list.len(value))
+    list.append(mut out, value)
+    if list.len(out) > limit {
+        return Error(TooLarge)
+    }
+    Ok(())
+}
+
+fn number(data: Bytes, mut at: u64) -> Result[u64, Error] {
+    let mut x = 0u64
+    for i in 0u64 .. 10 {
+        if at >= list.len(data) {
+            return Error(Truncated)
+        }
+        let b = data[at]
+        at += 1
+        if i == 9 && b > 1 {
+            return Error(Malformed)
+        }
+        x |= (int.widen(b & 127) : u64) << (7 * i)
+        if b < 128 {
+            return Ok(x)
+        }
+    }
+    Error(Malformed)
+}
+
+pkg fn field(data: Bytes, mut at: u64) -> Result[(u64, u64, u64), Error] {
+    let tag = number(data, mut at)?
+    if tag < 8 || tag > 0xffffffff {
+        return Error(Malformed)
+    }
+    let n: u64 = match tag & 7 {
+        0 => {
+            let _ = number(data, mut at)?
+            0
+        },
+        1 => 8,
+        2 => number(data, mut at)?,
+        5 => 4,
+        _ => return Error(Malformed),
+    }
+    if n > list.len(data) - at {
+        return Error(Truncated)
+    }
+    let start = at
+    at += n
+    Ok((tag >> 3, tag & 7, start))
+}
+
+pkg fn text(raw: Bytes) -> Result[String, Error] {
+    Ok(string.from_utf8(clone(raw)) ?=> |_| Malformed)
+}

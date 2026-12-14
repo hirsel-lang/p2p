@@ -1,0 +1,112 @@
+const HEADER: String = "/multistream/1.0.0"
+
+pub type Status: key = Header | Negotiating | Selected(String) | Unavailable | Failed
+
+pub opaque type Session {
+    dialer: bool,
+    protocols: List[String],
+    current: u64,
+    phase: Status,
+    input: wire.Reader,
+}
+
+pkg fn valid(s: String) -> bool {
+    let raw = string.as_bytes(s)
+    list.len(raw) > 1
+        && list.len(raw) < 1024
+        && raw[0] == b'/'
+        && list.find_byte(raw, 0, list.len(raw), 10) == None
+}
+
+fn write(mut out: Bytes, text: String) {
+    bytebuf.append_uleb(mut out, string.byte_len(text) + 1)
+    bytebuf.write(mut out, text)
+    list.push(mut out, 10)
+}
+
+pub fn start(dialer: bool, protocols: List[String], mut out: Bytes) -> Result[Session, wire.Error] {
+    if dialer && list.is_empty(protocols) {
+        return Error(NoCommonProtocol)
+    }
+    for p in protocols {
+        if !valid(p) || p == HEADER {
+            return Error(Malformed)
+        }
+    }
+    write(mut out, HEADER)
+    if dialer {
+        write(mut out, protocols[0])
+    }
+    Ok(Session(
+        dialer: dialer,
+        protocols: clone(protocols),
+        current: 0,
+        phase: Header,
+        input: wire.reader(Token),
+    ))
+}
+
+pub fn status(s: Session) -> Status {
+    clone(s.phase)
+}
+
+fn token(mut s: Session, raw: Bytes, mut out: Bytes) -> Result[(), wire.Error] {
+    let n = list.len(raw)
+    if n < 2 || raw[n - 1] != 10 || list.find_byte(raw, 0, n - 1, 10) != None {
+        return Error(Malformed)
+    }
+    let Some(text) = string.view_utf8(list.slice(raw, 0, n - 1)) else {
+        return Error(Malformed)
+    }
+    if s.phase == Header {
+        if text != HEADER {
+            return Error(Malformed)
+        }
+        s.phase = Negotiating
+    } else if s.dialer {
+        if text == s.protocols[s.current] {
+            s.phase = Selected(clone(text))
+        } else if text == "na" {
+            s.current += 1
+            if s.current == list.len(s.protocols) {
+                s.phase = Unavailable
+            } else {
+                write(mut out, s.protocols[s.current])
+            }
+        } else {
+            return Error(Malformed)
+        }
+    } else {
+        for p in s.protocols {
+            if p == text {
+                write(mut out, text)
+                s.phase = Selected(clone(text))
+                return Ok(())
+            }
+        }
+        write(mut out, "na")
+    }
+    Ok(())
+}
+
+pub fn feed(mut s: Session, data: Bytes, mut at: u64, mut out: Bytes) -> Result[(), wire.Error] {
+    if s.phase == Failed {
+        return Error(Malformed)
+    }
+    while s.phase == Header || s.phase == Negotiating {
+        match wire.feed(mut s.input, data, mut at) {
+            Ok(None) => break,
+            Ok(Some(raw)) => {
+                if let Error(e) = token(mut s, raw, mut out) {
+                    s.phase = Failed
+                    return Error(e)
+                }
+            },
+            Error(e) => {
+                s.phase = Failed
+                return Error(e)
+            },
+        }
+    }
+    Ok(())
+}

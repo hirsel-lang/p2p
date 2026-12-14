@@ -1,0 +1,105 @@
+pub const PROTOCOL: String = "/ipfs/id/1.0.0"
+
+pub type Message {
+    public_key: Bytes,
+    listen_addrs: List[Bytes],
+    protocols: List[String],
+    observed_addr: Bytes,
+    protocol_version: String,
+    agent_version: String,
+    signed_record: Bytes,
+}
+
+pub fn empty() -> Message {
+    Message(
+        public_key: [],
+        listen_addrs: [],
+        protocols: [],
+        observed_addr: [],
+        protocol_version: "",
+        agent_version: "",
+        signed_record: [],
+    )
+}
+
+fn optional(mut out: Bytes, field: u8, data: Bytes) -> Result[(), wire.Error] {
+    if !list.is_empty(data) {
+        wire.put(mut out, field, data, 4096)?
+    }
+    Ok(())
+}
+
+pub fn encode(m: Message) -> Result[Bytes, wire.Error] {
+    let mut out: Bytes = []
+    if !list.is_empty(m.public_key) {
+        let _ = peer_id.decode(m.public_key) ?=> |_| Malformed
+    }
+    optional(mut out, 1, m.public_key)?
+    for addr in m.listen_addrs {
+        wire.put(mut out, 2, addr, 4096)?
+    }
+    for p in m.protocols {
+        if !multistream.valid(p) {
+            return Error(Malformed)
+        }
+        wire.put(mut out, 3, string.as_bytes(p), 4096)?
+    }
+    optional(mut out, 4, m.observed_addr)?
+    optional(mut out, 5, string.as_bytes(m.protocol_version))?
+    optional(mut out, 6, string.as_bytes(m.agent_version))?
+    optional(mut out, 8, m.signed_record)?
+    Ok(take out)
+}
+
+pub fn frame(m: Message) -> Result[Bytes, wire.Error] {
+    let data = encode(m)?
+    let mut out: Bytes = []
+    bytebuf.append_uleb(mut out, list.len(data))
+    list.append(mut out, data)
+    Ok(take out)
+}
+
+pub fn decode(data: Bytes, expected_peer: Bytes) -> Result[Message, wire.Error] {
+    if list.len(data) > 4096 {
+        return Error(TooLarge)
+    }
+    let mut m = empty()
+    let mut at = 0u64
+    while at < list.len(data) {
+        let (field, kind, start) = wire.field(data, mut at)?
+        if (field <= 6 || field == 8) && kind != 2 {
+            return Error(Malformed)
+        }
+        let raw = list.slice(data, start, at)
+        match field {
+            1 => {
+                if !list.is_empty(m.public_key) || !peer_id.verify(expected_peer, raw) {
+                    return Error(WrongPeer)
+                }
+                m.public_key = clone(raw)
+            },
+            2 => list.push(mut m.listen_addrs, clone(raw)),
+            3 => {
+                let p = wire.text(raw)?
+                if !multistream.valid(p) {
+                    return Error(Malformed)
+                }
+                list.push(mut m.protocols, take p)
+            },
+            4 => {
+                m.observed_addr = clone(raw)
+            },
+            5 => {
+                m.protocol_version = wire.text(raw)?
+            },
+            6 => {
+                m.agent_version = wire.text(raw)?
+            },
+            8 => {
+                m.signed_record = clone(raw)
+            },
+            _ => (),
+        }
+    }
+    Ok(take m)
+}

@@ -1,0 +1,191 @@
+fn component(text: String, mut at: u64) -> Result[View[String], Error] in text {
+    let b = string.as_bytes(text)
+    if at >= list.len(b) || b[at] != b'/' {
+        return Error(Invalid)
+    }
+    at += 1
+    let start = at
+    while at < list.len(b) && b[at] != b'/' {
+        at += 1
+    }
+    if at == start {
+        return Error(Invalid)
+    }
+    Ok(string.slice(text, start, at))
+}
+
+fn dns(data: Bytes) -> Result[(), Error] {
+    if list.len(data) > 253 {
+        return Error(Limit)
+    }
+    let mut width = 0u64
+    let mut hyphen = false
+    for b in data {
+        if b == b'.' {
+            if width == 0 || hyphen {
+                return Error(Invalid)
+            }
+            width = 0
+        } else {
+            hyphen = b == b'-'
+            if !(b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || (hyphen && width != 0)) {
+                return Error(Invalid)
+            }
+            width += 1
+            if width > 63 {
+                return Error(Invalid)
+            }
+        }
+    }
+    if width == 0 || hyphen {
+        return Error(Invalid)
+    }
+    Ok(())
+}
+
+fn port(data: Bytes) -> Result[u16, Error] {
+    if list.len(data) > 5 || (list.len(data) > 1 && data[0] == 48) {
+        return Error(Invalid)
+    }
+    let mut x = 0u64
+    for b in data {
+        if b < 48 || b > 57 {
+            return Error(Invalid)
+        }
+        x = x * 10 + int.widen(b - 48)
+    }
+    if x > 65535 {
+        return Error(Invalid)
+    }
+    Ok(int.narrow(x))
+}
+
+pub fn parse_addr(text: String) -> Result[Bytes, Error] {
+    if string.is_empty(text) || string.byte_len(text) > 32768 {
+        return Error(Invalid)
+    }
+    let mut at = 0u64
+    let mut out: Bytes = []
+    while at < string.byte_len(text) {
+        let name = component(text, mut at)?
+        let code: u64 = match name {
+            "ip4" => 4,
+            "ip6" => 41,
+            "dns4" => 54,
+            "dns6" => 55,
+            "tcp" => 6,
+            "udp" => 273,
+            "quic-v1" => 461,
+            "ws" => 477,
+            "p2p" => 421,
+            "p2p-circuit" => 290,
+            _ => return Error(Invalid),
+        }
+        bytebuf.append_uleb(mut out, code)
+        if code == 461 || code == 477 || code == 290 {
+            continue
+        }
+        let value = component(text, mut at)?
+        let data = string.as_bytes(value)
+        match code {
+            4 | 41 => {
+                let Some(ip) = std.net.parse_canonical_ip(data) else {
+                    return Error(Invalid)
+                }
+                if code == 4 {
+                    let Some(v) = std.net.v4_bits(ip) else {
+                        return Error(Invalid)
+                    }
+                    list.put_word_be(mut out, v)
+                } else {
+                    let mut canonical = string.new()
+                    std.net.push_ip(mut canonical, ip)
+                    if canonical != value {
+                        return Error(Invalid)
+                    }
+                    let Some((hi, lo)) = std.net.v6_bits(ip) else {
+                        return Error(Invalid)
+                    }
+                    list.put_word_be(mut out, hi)
+                    list.put_word_be(mut out, lo)
+                }
+            },
+            6 | 273 => list.put_word_be(mut out, port(data)?),
+            421 => {
+                let id = peer_id.parse(value) ?=> |_| Invalid
+                let shown = peer_id.display(id) ?=> |_| Invalid
+                if shown != value {
+                    return Error(Invalid)
+                }
+                bytebuf.append_uleb(mut out, list.len(id))
+                list.append(mut out, id)
+            },
+            _ => {
+                dns(data)?
+                bytebuf.append_uleb(mut out, list.len(data))
+                list.append(mut out, data)
+            }
+        }
+    }
+    if list.len(out) > 4096 {
+        return Error(Limit)
+    }
+    Ok(take out)
+}
+
+pub fn format_addr(data: Bytes) -> Result[String, Error] {
+    if list.is_empty(data) || list.len(data) > 4096 {
+        return Error(Invalid)
+    }
+    let mut out = string.new()
+    let mut at = 0u64
+    while at < list.len(data) {
+        let code = read_varint(data, mut at)?
+        let name: String = match code {
+            4 => "/ip4/",
+            41 => "/ip6/",
+            54 => "/dns4/",
+            55 => "/dns6/",
+            6 => "/tcp/",
+            273 => "/udp/",
+            461 => "/quic-v1",
+            477 => "/ws",
+            421 => "/p2p/",
+            290 => "/p2p-circuit",
+            _ => return Error(Invalid),
+        }
+        string.push(mut out, name)
+        let n: u64 = match code {
+            4 => 4,
+            41 => 16,
+            6 | 273 => 2,
+            461 | 477 | 290 => continue,
+            _ => read_varint(data, mut at)?,
+        }
+        if n > list.len(data) - at {
+            return Error(Short)
+        }
+        let raw = list.slice(data, at, at + n)
+        match code {
+            4 => std.net.push_ip(mut out, std.net.from_v4_bits(list.word_be(raw, 0))),
+            41 => std.net.push_ip(
+                mut out,
+                std.net.from_v6_bits(list.word_be(raw, 0), list.word_be(raw, 8)),
+            ),
+            6 | 273 => {
+                let v: u16 = list.word_be(raw, 0)
+                string.push(mut out, "\(v)")
+            },
+            421 => string.push(mut out, peer_id.display(raw) ?=> |_| Invalid),
+            _ => {
+                dns(raw)?
+                let Some(s) = string.view_utf8(raw) else {
+                    return Error(Invalid)
+                }
+                string.push(mut out, s)
+            },
+        }
+        at += n
+    }
+    Ok(take out)
+}

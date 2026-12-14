@@ -1,0 +1,392 @@
+fn hex(s: String) -> Bytes {
+    let mut out: Bytes = []
+    assert(std.hex.decode(mut out, string.as_bytes(s)))
+    take out
+}
+
+@test
+fn varints() {
+    for (
+        x,
+        raw,
+    ) in [
+        (0u64, "00"),
+        (127u64, "7f"),
+        (128u64, "8001"),
+        (421u64, "a503"),
+        (0x7fffffffffffffffu64, "ffffffffffffffff7f"),
+    ] {
+        assert(multiformats.varint(x) == Ok(hex(raw)))
+        let mut at = 0u64
+        assert(multiformats.read_varint(hex(raw), mut at) == Ok(x))
+        assert(at == list.len(hex(raw)))
+    }
+    assert(result.is_err(multiformats.varint(1u64 << 63)))
+    for raw in ["80", "8000", "818000", "ffffffffffffffffff", "80808080808080808001"] {
+        let mut at = 0u64
+        assert(result.is_err(multiformats.read_varint(hex(raw), mut at)))
+        assert(at == 0)
+    }
+}
+
+@test
+fn hashes_and_bases() {
+    assert(
+        multiformats.multihash(18, b"abc")
+            == Ok(hex("1220ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")),
+    )
+    assert(multiformats.multihash(0, b"abc") == Ok(hex("0003616263")))
+    assert(result.is_err(multiformats.digest([18, 1, 1])))
+    assert(result.is_err(multiformats.digest([0, 1, 1, 1])))
+    assert(multiformats.multibase(b"Hello World!") == "z2NEpo7TZRRrLZSi2U")
+    assert(multiformats.unmultibase("z112") == Ok([0, 0, 1]))
+    assert(result.is_err(multiformats.unmultibase("zO0Il")))
+    assert(result.is_err(multiformats.unmultibase("1")))
+}
+
+@test
+fn peer_examples() {
+    let sha = result.unwrap(peer_id.parse("QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N"))
+    assert(peer_id.parse("bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe") == Ok(sha))
+    let text = "12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA"
+    let id = result.unwrap(peer_id.parse(text))
+    assert(peer_id.verify(id, list.slice(id, 2, 38)))
+    assert(peer_id.display(id) == Ok(clone(text)))
+    let addr = "/ip4/127.0.0.1/tcp/4001/p2p/\(text)/p2p-circuit"
+    let mut expected = hex("047f000001060fa1a50326")
+    list.append(mut expected, id)
+    list.append(mut expected, [162, 2])
+    assert(multiformats.parse_addr(addr) == Ok(clone(expected)))
+    assert(multiformats.format_addr(expected) == Ok(addr))
+}
+
+@test
+fn addresses() {
+    for (
+        s,
+        h,
+    ) in [
+        ("/ip6/2001:db8::1/udp/443/quic-v1", "2920010db8000000000000000000000001910201bbcd03"),
+        ("/dns4/a.io/tcp/80/ws", "3604612e696f060050dd03"),
+        ("/dns6/b.io/udp/0", "3704622e696f91020000"),
+    ] {
+        assert(multiformats.parse_addr(s) == Ok(hex(h)))
+        assert(multiformats.format_addr(hex(h)) == Ok(clone(s)))
+    }
+    for bad in [
+        "",
+        "/",
+        "/ip6/0:0:0:0:0:0:0:1",
+        "/ip4/127.1",
+        "/tcp/1/",
+        "/udp/65536",
+        "/tcp/01",
+        "/dns4/-a",
+        "/dns6/a..io",
+        "/p2p/1",
+        "/ipfs/a",
+    ] {
+        assert(result.is_err(multiformats.parse_addr(bad)))
+    }
+    for bad in ["84007f000001", "3602ff", "0401", "ff01", "a5030100", "36032e612e"] {
+        assert(result.is_err(multiformats.format_addr(hex(bad))))
+    }
+}
+
+fn key_vector(encoded: String, peer: String) {
+    let raw = hex(encoded)
+    let k = result.unwrap(peer_id.decode(raw))
+    assert(peer_id.encode(k) == Ok(clone(raw)))
+    assert(peer_id.derive(k) == Ok(hex(peer)))
+    assert(peer_id.verify(hex(peer), raw))
+    for n in 0u64 .. list.len(raw) {
+        assert(result.is_err(peer_id.decode(list.slice(raw, 0, n))))
+    }
+}
+
+@test
+fn strict_keys() {
+    for bad in [
+        "120101",
+        "088100120101",
+        "1201010801",
+        "080112810001",
+        "08011201011800",
+        "080112200000000000000000000000000000000000000000000000000000000000000000",
+    ] {
+        assert(result.is_err(peer_id.decode(hex(bad))))
+    }
+}
+
+@test
+fn public_keys() {
+    key_vector(
+        "0803125b3059301306072a8648ce3d020106082a8648ce3d03010703420004de3d300fa36ae0e8f5d530899d83abab44abf3161f162a4bc901d8e6ecda020e8b6d5f8da30525e71d6851510c098e5c47c646a597fb4dcec034e9f77c409e62",
+        "122068362c312e155f4f7290b67f5cd094a22a0a4fbf20efd8c287934419350d36f7",
+    )
+    key_vector(
+        "080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e",
+        "0024080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e",
+    )
+    key_vector(
+        "08021221037777e994e452c21604f91de093ce415f5432f701dd8cd1a7a6fea0e630bfca99",
+        "002508021221037777e994e452c21604f91de093ce415f5432f701dd8cd1a7a6fea0e630bfca99",
+    )
+    key_vector(
+        "080012a60430820222300d06092a864886f70d01010105000382020f003082020a0282020100e1beab071d08200bde24eef00d049449b07770ff9910257b2d7d5dda242ce8f0e2f12e1af4b32d9efd2c090f66b0f29986dbb645dae9880089704a94e5066d594162ae6ee8892e6ec70701db0a6c445c04778eb3de1293aa1a23c3825b85c6620a2bc3f82f9b0c309bc0ab3aeb1873282bebd3da03c33e76c21e9beb172fd44c9e43be32e2c99827033cf8d0f0c606f4579326c930eb4e854395ad941256542c793902185153c474bed109d6ff5141ebf9cd256cf58893a37f83729f97e7cb435ec679d2e33901d27bb35aa0d7e20561da08885ef0abbf8e2fb48d6a5487047a9ecb1ad41fa7ed84f6e3e8ecd5d98b3982d2a901b4454991766da295ab78822add5612a2df83bcee814cf50973e80d7ef38111b1bd87da2ae92438a2c8cbcc70b31ee319939a3b9c761dbc13b5c086d6b64bf7ae7dacc14622375d92a8ff9af7eb962162bbddebf90acb32adb5e4e4029f1c96019949ecfbfeffd7ac1e3fbcc6b6168c34be3d5a2e5999fcbb39bba7adbca78eab09b9bc39f7fa4b93411f4cc175e70c0a083e96bfaefb04a9580b4753c1738a6a760ae1afd851a1a4bdad231cf56e9284d832483df215a46c1c21bdf0c6cfe951c18f1ee4078c79c13d63edb6e14feaeffabc90ad317e4875fe648101b0864097e998f0ca3025ef9638cd2b0caecd3770ab54a1d9c6ca959b0f5dcbc90caeefc4135baca6fd475224269bbe1b0203010001",
+        "1220b6c8a8c0a3105fc27afca4fb1173791f038e4343fd56b7c67b616dbc30a04ccd",
+    )
+}
+
+@test
+fn transcript() {
+    let mut t = noise_wire.transcript(b"John Galt")
+    assert(result.is_err(noise_wire.absorb(mut t, ThirdPayload, b"")))
+    result
+        .unwrap(noise_wire.absorb(
+        mut t,
+        FirstEphemeral,
+        hex("ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944"),
+    ))
+    result.unwrap(noise_wire.absorb(mut t, FirstPayload, hex("4c756477696720766f6e204d69736573")))
+    result
+        .unwrap(noise_wire.absorb(
+        mut t,
+        SecondEphemeral,
+        hex("95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843"),
+    ))
+    result
+        .unwrap(noise_wire.absorb(
+        mut t,
+        SecondStatic,
+        hex(
+            "81cbad1f276e038c48378ffce2b65285e08d6b68aaa3629a5a8639392490e5b9bd5269c2f1e4f488ed8831161f19b781",
+        ),
+    ))
+    result
+        .unwrap(noise_wire.absorb(
+        mut t,
+        SecondPayload,
+        hex("5528f8982ffe09be9b5c412f8a0db50f8814c7194e83f23dbd8d162c9326ad"),
+    ))
+    result
+        .unwrap(noise_wire.absorb(
+        mut t,
+        ThirdStatic,
+        hex(
+            "c7195ffacac1307ff99046f219750fc47693e23c3cb08b89c2af808b444850a80ae475b9df0f169ae80a89be0865b57f",
+        ),
+    ))
+    result
+        .unwrap(noise_wire.absorb(
+        mut t,
+        ThirdPayload,
+        hex("58c9fea0d4ec82a286427402f113e4b6ae769a1d95941d49b25030"),
+    ))
+    assert(noise_wire.next(t) == Complete)
+    assert(
+        noise_wire.hash(t)
+            == hex("c8e5f64e846193be2a834104c2a009868d6c9f3bd3c186299888b488b2f1f58e"),
+    )
+}
+
+fn key() -> Bytes {
+    hex("080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e")
+}
+
+fn payload() -> Bytes {
+    hex(
+        "0a24080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1240000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f22130a03616263120c2f79616d75782f312e302e30",
+    )
+}
+
+fn message() -> Bytes {
+    hex(
+        "0a24080112201ed1e8fae2c4a144b8be8fd4b47bf3d3b34b871c3cacf6010f0e42d474fce27e1208047f000001060fa11a102f697066732f70696e672f312e302e302208047f000001060fa12a0a697066732f312e302e3032046e6f64654203616263",
+    )
+}
+
+fn split_frame(format: wire.Format, framed: Bytes, body: Bytes) {
+    for cut in 0u64 .. list.len(framed) {
+        let mut r = wire.reader(format)
+        let mut at = 0u64
+        assert(wire.feed(mut r, list.slice(framed, 0, cut), mut at) == Ok(None))
+        assert(at == cut)
+        if cut > 0 {
+            assert(wire.finish(r) == Error(Truncated))
+        }
+        assert(wire.feed(mut r, framed, mut at) == Ok(Some(clone(body))))
+        assert(at == list.len(framed))
+        assert(wire.finish(r) == Ok(()))
+    }
+}
+
+@test
+fn handshake_payload() {
+    let mut raw = payload()
+    let p = result.unwrap(noise_wire.decode(raw))
+    assert(p.identity_key == key())
+    assert(p.stream_muxers == ["/yamux/1.0.0"])
+    assert(p.cert_hashes == [b"abc"])
+    assert(noise_wire.encode(p) == Ok(clone(raw)))
+    let framed = result.unwrap(noise_wire.frame(raw))
+    assert(framed[0] == 0 && int.widen(framed[1]) == list.len(raw))
+    split_frame(Noise, framed, raw)
+    assert(!noise_wire.verify_ed25519(p, result.unwrap(multiformats.multihash(0, key())), key()))
+    list.append(mut raw, [72, 1, 82, 1, 0])
+    assert(result.is_ok(noise_wire.decode(raw)))
+    list.push(mut raw, 0)
+    assert(result.is_err(noise_wire.decode(raw)))
+    assert(noise_wire.choose_muxer(["/a", "/b"], ["/b", "/a"]) == Ok(Some("/a")))
+    assert(noise_wire.choose_muxer([], ["/a"]) == Ok(None))
+    assert(noise_wire.choose_muxer(["/a"], ["/b"]) == Error(NoCommonProtocol))
+}
+
+@test
+fn identify_vector() {
+    let expected = result.unwrap(multiformats.multihash(0, key()))
+    let mut raw = message()
+    let m = result.unwrap(identify.decode(raw, expected))
+    assert(m.protocols == [ping.PROTOCOL] && m.agent_version == "node")
+    assert(m.listen_addrs == [hex("047f000001060fa1")] && m.signed_record == b"abc")
+    assert(identify.encode(m) == Ok(clone(raw)))
+    assert(result.is_err(identify.decode(raw, b"wrong")))
+    let framed = result.unwrap(identify.frame(m))
+    split_frame(Identify, framed, raw)
+    list.append(mut raw, [77, 1, 2, 3, 4])
+    assert(result.is_ok(identify.decode(raw, expected)))
+    list.append(mut raw, [82, 1])
+    assert(result.is_err(identify.decode(raw, expected)))
+}
+
+fn fragmented(mut s: multistream.Session, data: Bytes, mut out: Bytes) {
+    for i in 0u64 .. list.len(data) {
+        let mut at = 0u64
+        result.unwrap(multistream.feed(mut s, list.slice(data, i, i + 1), mut at, mut out))
+        assert(at == 1)
+    }
+}
+
+@test
+fn negotiation_and_handoff() {
+    let mut request: Bytes = []
+    let mut response: Bytes = []
+    let mut dial = result.unwrap(multistream.start(true, ["/other", "/noise"], mut request))
+    let mut listen = result.unwrap(multistream.start(false, ["/noise"], mut response))
+    assert(response == b"\x13/multistream/1.0.0\n")
+    fragmented(mut listen, request, mut response)
+    list.clear(mut request)
+    assert(response == b"\x13/multistream/1.0.0\n\x03na\n")
+    fragmented(mut dial, response, mut request)
+    list.clear(mut response)
+    assert(request == b"\x07/noise\n")
+    list.append(mut request, b"first")
+    let mut at = 0u64
+    result.unwrap(multistream.feed(mut listen, request, mut at, mut response))
+    assert(
+        multistream.status(listen) == Selected("/noise")
+            && list.slice(request, at, list.len(request)) == b"first",
+    )
+    list.append(mut response, b"reply")
+    at = 0
+    result.unwrap(multistream.feed(mut dial, response, mut at, mut request))
+    assert(
+        multistream.status(dial) == Selected("/noise")
+            && list.slice(response, at, list.len(response)) == b"reply",
+    )
+}
+
+@test
+fn negotiation_errors() {
+    let mut out: Bytes = []
+    let mut s = result.unwrap(multistream.start(true, ["/a"], mut out))
+    fragmented(mut s, b"\x13/multistream/1.0.0\n\x03na\n", mut out)
+    assert(multistream.status(s) == Unavailable)
+    for bad in ["00", "8100", "8108", "020101", "022f0a"] {
+        let mut listener = result.unwrap(multistream.start(false, ["/a"], mut out))
+        let mut at = 0u64
+        assert(result.is_err(multistream.feed(mut listener, hex(bad), mut at, mut out)))
+        assert(multistream.status(listener) == Failed)
+    }
+}
+
+@test
+fn ping_echo() {
+    let mut echo = ping.listener()
+    let mut out: Bytes = []
+    let mut input: Bytes = []
+    for i in 0u64 .. 64 {
+        list.push(mut input, int.narrow(i))
+        result.unwrap(ping.feed(mut echo, list.slice(input, i, i + 1), mut out))
+        assert(list.len(out) == list.len(input) / 32 * 32)
+    }
+    assert(out == input && ping.finish(echo) == Ok(()))
+    assert(ping.matches(list.slice(input, 0, 32), list.slice(out, 0, 32)))
+    assert(!ping.matches(input, out))
+    result.unwrap(ping.feed(mut echo, [0], mut out))
+    assert(ping.finish(echo) == Error(Truncated))
+}
+
+@test
+fn identity_signature() {
+    let mut p = result
+        .unwrap(noise_wire
+        .decode(hex(
+        "0a24080112205e563f2f2fbb2bc65e1bc69277b7cc8d6050ab52b71a847eb7acf97e7e91e8dd12405070bac1eec41c9e7c5a367fe6fb7fd282bd353aefc70816658fc301d5987cbdf494394a9fa56c2b4dccba2ba21a6548243d7b0ac682501c785e6c5d91b93301",
+    )))
+    let mut public = hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    let id = result.unwrap(multiformats.multihash(0, p.identity_key))
+    assert(noise_wire.verify_ed25519(p, id, public))
+    assert(!noise_wire.verify_ed25519(p, result.unwrap(multiformats.multihash(0, key())), public))
+    public[0] ^= 1
+    assert(!noise_wire.verify_ed25519(p, id, public))
+    public[0] ^= 1
+    p.identity_sig[0] ^= 1
+    assert(!noise_wire.verify_ed25519(p, id, public))
+}
+
+@test
+fn frame_limits_and_coalescing() {
+    let mut body: Bytes = []
+    list.fill(mut body, 65535, 0xab)
+    let mut raw = result.unwrap(noise_wire.frame(body))
+    assert(raw[0] == 255 && raw[1] == 255)
+    list.append(mut raw, [0, 1, 7])
+    let mut r = wire.reader(Noise)
+    let mut at = 0u64
+    assert(wire.feed(mut r, raw, mut at) == Ok(Some(clone(body))))
+    assert(at == 65537)
+    assert(wire.feed(mut r, raw, mut at) == Ok(Some([7])))
+    list.push(mut body, 0)
+    assert(noise_wire.frame(body) == Error(TooLarge))
+    let mut messages = wire.reader(Identify)
+    at = 0
+    assert(wire.feed(mut messages, [129, 32], mut at) == Error(TooLarge))
+    let mut m = identify.empty()
+    m.signed_record = list.with_capacity(4094)
+    list.fill(mut m.signed_record, 4093, 1)
+    let frame = result.unwrap(identify.frame(m))
+    assert(list.len(frame) == 4098)
+    list.push(mut m.signed_record, 1)
+    assert(identify.frame(m) == Error(TooLarge))
+}
+
+@test
+fn empty_prologue() {
+    let mut t = noise_wire.transcript(b"")
+    assert(
+        noise_wire.hash(t)
+            == hex("f3d15e6108ed9556171207baa58f97d29a13c6be40595166066e2e0958dc002d"),
+    )
+    result
+        .unwrap(noise_wire.absorb(
+        mut t,
+        FirstEphemeral,
+        hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"),
+    ))
+    result.unwrap(noise_wire.absorb(mut t, FirstPayload, b""))
+    assert(
+        noise_wire.hash(t)
+            == hex("cedeef651ebb1dbad59664efe85bcd74e7de2a23595c1e1dcbca072f7d2dad7e"),
+    )
+}

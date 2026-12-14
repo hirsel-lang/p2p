@@ -1,0 +1,284 @@
+fn hex(s: String) -> Bytes {
+    let mut out: Bytes = []
+    assert(std.hex.decode(mut out, string.as_bytes(s)))
+    take out
+}
+
+fn connection(client: bool) -> yamux.Connection {
+    result.unwrap(yamux.new(client, result.unwrap(yamux.reservation(4)), 2))
+}
+
+fn transfer(mut a: yamux.Connection, mut b: yamux.Connection) {
+    while let Some(frame) = yamux.poll_output(mut a) {
+        result.unwrap(yamux.feed(mut b, frame))
+    }
+}
+
+fn one_byte(mut c: yamux.Connection, data: Bytes) {
+    for i in 0u64 .. list.len(data) {
+        result.unwrap(yamux.feed(mut c, list.slice(data, i, i + 1)))
+    }
+}
+
+fn pair(mut a: yamux.Connection, mut b: yamux.Connection) -> u32 {
+    let id = result.unwrap(yamux.open_stream(mut a))
+    transfer(mut a, mut b)
+    assert(yamux.accept_stream(mut b) == Ok(id))
+    transfer(mut b, mut a)
+    id
+}
+
+@test
+fn header_vectors() {
+    let mut server = connection(false)
+    one_byte(mut server, hex("00000005000000010000000470696e67"))
+    assert(yamux.accept_stream(mut server) == Ok(1))
+    assert(yamux.poll_output(mut server) == Some(hex("000100020000000100000000")))
+    assert(yamux.recv(mut server, 1, 2) == Ok(b"pi"))
+    assert(yamux.recv(mut server, 1, 8) == Ok(b"ng"))
+    assert(yamux.recv(mut server, 1, 1) == Ok([]))
+    assert(yamux.send(mut server, 1, b"pong") == Ok(4))
+    result.unwrap(yamux.close(mut server, 1))
+    assert(yamux.send(mut server, 1, b"x") == Error(Closed))
+    assert(yamux.poll_output(mut server) == Some(hex("000000040000000100000004706f6e67")))
+    result.unwrap(yamux.release(mut server, 1))
+    assert(yamux.active(server) == 0)
+    let mut client = connection(true)
+    assert(yamux.open_stream(mut client) == Ok(1))
+    assert(yamux.poll_output(mut client) == Some(hex("000100010000000100000000")))
+    one_byte(mut client, hex("000000060000000100000004706f6e67"))
+    assert(yamux.pending(client, false) == 0)
+    assert(yamux.recv(mut client, 1, 8) == Ok(b"pong"))
+    assert(yamux.recv(mut client, 1, 1) == Ok([]))
+}
+
+@test
+fn every_split() {
+    let raw = hex(
+        "000000010000000100000003616263000000040000000100000003646566000200010000000012345678",
+    )
+    for cut in 0u64 .. list.len(raw) + 1 {
+        let mut c = connection(false)
+        result.unwrap(yamux.feed(mut c, list.slice(raw, 0, cut)))
+        result.unwrap(yamux.feed(mut c, list.slice(raw, cut, list.len(raw))))
+        assert(yamux.poll_output(mut c) == Some(hex("000200020000000012345678")))
+        assert(yamux.accept_stream(mut c) == Ok(1))
+        assert(yamux.recv(mut c, 1, 6) == Ok(b"abcdef"))
+        assert(yamux.recv(mut c, 1, 1) == Ok([]))
+    }
+}
+
+@test
+fn funded_admission() {
+    let one = result.unwrap(yamux.reservation(1))
+    assert(result.is_err(yamux.new(true, one - 1, 1)))
+    let mut a = result.unwrap(yamux.new(true, one, 1))
+    assert(yamux.capacity(a) == 1)
+    assert(yamux.open_stream(mut a) == Ok(1))
+    assert(yamux.open_stream(mut a) == Error(Limit))
+    result.unwrap(yamux.reset(mut a, 1, 0))
+    assert(yamux.open_stream(mut a) == Ok(3))
+    let mut large = result.unwrap(yamux.new(true, result.unwrap(yamux.reservation(256)), 256))
+    for k in 0u64 .. 256 {
+        assert(yamux.open_stream(mut large) == Ok(int.narrow(2 * k + 1)))
+        assert(yamux.poll_output(mut large) != None)
+    }
+    assert(yamux.active(large) == 256 && yamux.open_stream(mut large) == Error(Limit))
+}
+
+@test
+fn backlog_and_rejection() {
+    let mut a = connection(true)
+    let mut b = result.unwrap(yamux.new(false, result.unwrap(yamux.reservation(4)), 1))
+    assert(yamux.open_stream(mut a) == Ok(1))
+    assert(yamux.open_stream(mut a) == Ok(3))
+    assert(yamux.open_stream(mut a) == Error(Blocked))
+    assert(yamux.send(mut a, 3, b"early") == Ok(5))
+    transfer(mut a, mut b)
+    assert(yamux.pending(b, true) == 1)
+    assert(yamux.poll_output(mut b) == Some(hex("000100080000000300000000")))
+    assert(yamux.accept_stream(mut b) == Ok(1))
+    transfer(mut b, mut a)
+    assert(yamux.open_stream(mut a) == Ok(5))
+}
+
+@test
+fn stalled_reader() {
+    let mut a = connection(true)
+    let mut b = connection(false)
+    let slow = pair(mut a, mut b)
+    let fast = pair(mut a, mut b)
+    let mut block: Bytes = []
+    list.fill(mut block, yamux.QUANTUM, 42)
+    for k in 0u64 .. 16 {
+        block[0] = int.narrow(k)
+        assert(yamux.send(mut a, slow, block) == Ok(yamux.QUANTUM))
+        transfer(mut a, mut b)
+    }
+    assert(yamux.send(mut a, slow, b"x") == Error(Blocked))
+    assert(yamux.poll_output(mut b) == None)
+    for k in 0u64 .. 64 {
+        block[0] = int.narrow(k)
+        assert(yamux.send(mut a, fast, block) == Ok(yamux.QUANTUM))
+        transfer(mut a, mut b)
+        for j in 0u64 .. 4 {
+            let got = result.unwrap(yamux.recv(mut b, fast, 4096))
+            assert(got == list.slice(block, j * 4096, (j + 1) * 4096))
+        }
+        transfer(mut b, mut a)
+    }
+    assert(yamux.send(mut a, slow, b"x") == Error(Blocked))
+    assert(yamux.recv(mut b, slow, 3) == Ok([0, 42, 42]))
+    let credit = option.unwrap(yamux.poll_output(mut b))
+    assert(credit == hex("000100000000000100000003"))
+    result.unwrap(yamux.feed(mut a, credit))
+    assert(yamux.send(mut a, slow, b"more") == Ok(3))
+    transfer(mut a, mut b)
+    assert(yamux.send(mut a, slow, b"e") == Error(Blocked))
+    let all = result.unwrap(yamux.recv(mut b, slow, yamux.WINDOW))
+    assert(list.len(all) == yamux.WINDOW)
+    for k in 1u64 .. 16 {
+        assert(all[k * yamux.QUANTUM - 3] == int.narrow(k))
+    }
+    assert(list.slice(all, yamux.WINDOW - 3, yamux.WINDOW) == b"mor")
+}
+
+@test
+fn reset_during_frame() {
+    let mut a = connection(true)
+    let mut b = connection(false)
+    let first = pair(mut a, mut b)
+    let second = pair(mut a, mut b)
+    assert(yamux.send(mut a, first, b"lost") == Ok(4))
+    let frame = option.unwrap(yamux.poll_output(mut a))
+    result.unwrap(yamux.feed(mut b, list.slice(frame, 0, 13)))
+    result.unwrap(yamux.reset(mut b, first, 0xdeadbeef))
+    let reset = option.unwrap(yamux.poll_output(mut b))
+    assert(reset == hex("0001000800000001deadbeef"))
+    result.unwrap(yamux.feed(mut a, reset))
+    assert(yamux.recv(mut a, first, 1) == Error(Reset(0xdeadbeef)))
+    result.unwrap(yamux.release(mut a, first))
+    one_byte(mut b, list.slice(frame, 13, 16))
+    assert(yamux.send(mut a, second, b"ordered") == Ok(7))
+    transfer(mut a, mut b)
+    assert(yamux.recv(mut b, second, 7) == Ok(b"ordered"))
+    assert(yamux.active(a) == 1 && yamux.active(b) == 1)
+}
+
+@test
+fn graceful_drain_and_ping() {
+    let mut a = connection(true)
+    let mut b = connection(false)
+    let id = pair(mut b, mut a)
+    assert(id == 2)
+    result.unwrap(yamux.ping(mut a, 0x12345678))
+    assert(yamux.ping(mut a, 1) == Error(Blocked))
+    transfer(mut a, mut b)
+    transfer(mut b, mut a)
+    assert(yamux.take_pong(mut a) == Some(0x12345678))
+    result.unwrap(yamux.go_away(mut b))
+    let frame = option.unwrap(yamux.poll_output(mut b))
+    assert(frame == hex("000300000000000000000000"))
+    result.unwrap(yamux.feed(mut a, frame))
+    assert(yamux.open_stream(mut a) == Error(Closed) && yamux.open_stream(mut b) == Error(Closed))
+    assert(yamux.send(mut a, id, b"last") == Ok(4))
+    result.unwrap(yamux.close(mut a, id))
+    transfer(mut a, mut b)
+    assert(yamux.recv(mut b, id, 8) == Ok(b"last"))
+    assert(yamux.recv(mut b, id, 8) == Ok([]))
+    result.unwrap(yamux.close(mut b, id))
+    transfer(mut b, mut a)
+    assert(yamux.recv(mut a, id, 8) == Ok([]))
+    result.unwrap(yamux.release(mut a, id))
+    result.unwrap(yamux.release(mut b, id))
+    assert(yamux.active(a) + yamux.active(b) == 0)
+}
+
+@test
+fn execution_uncertain() {
+    let mut a = connection(true)
+    let mut b = connection(false)
+    let id = result.unwrap(yamux.open_stream(mut a))
+    assert(yamux.send(mut a, id, b"commit") == Ok(6))
+    transfer(mut a, mut b)
+    assert(yamux.accept_stream(mut b) == Ok(id))
+    assert(yamux.recv(mut b, id, 16) == Ok(b"commit"))
+    assert(yamux.pending(a, false) == 1)
+    one_byte(mut a, hex("000300000000000000000000"))
+    assert(yamux.uncertain(a, id))
+    assert(yamux.disconnect(mut a) == Error(Uncertain))
+    assert(yamux.recv(mut a, id, 1) == Error(Uncertain))
+    let mut queued = connection(true)
+    let fresh = result.unwrap(yamux.open_stream(mut queued))
+    assert(yamux.send(mut queued, fresh, b"commit") == Ok(6))
+    assert(yamux.disconnect(mut queued) == Ok(()) && !yamux.uncertain(queued, fresh))
+}
+
+@test
+fn protocol_errors() {
+    for bad in [
+        "010100010000000100000000",
+        "000400000000000000000000",
+        "000000100000000100000000",
+        "000100010000000200000000",
+        "000100030000000100000000",
+        "000100010000000100000000000100010000000100000000",
+        "000000010000000100040001",
+        "000000010000000180000000",
+        "000000050000000100000000000000000000000100000001",
+        "0001000100000001ffffffff",
+        "000000080000000100000001",
+        "000200010000000100000000",
+        "000300000000000100000000",
+    ] {
+        let mut c = connection(false)
+        assert(yamux.feed(mut c, hex(bad)) == Error(Protocol))
+        assert(yamux.poll_output(mut c) == Some(hex("000300000000000000000001")))
+        assert(yamux.poll_output(mut c) == None)
+    }
+    for partial in ["00", "00000001000000010000000361"] {
+        let mut c = connection(false)
+        result.unwrap(yamux.feed(mut c, hex(partial)))
+        assert(yamux.disconnect(mut c) == Error(Truncated))
+    }
+}
+
+@test
+fn control_bound() {
+    let mut c = connection(false)
+    let ping = hex("000200010000000012345678")
+    for i in 0u64 .. 64 {
+        result.unwrap(yamux.feed(mut c, ping))
+    }
+    assert(yamux.feed(mut c, ping) == Error(Blocked))
+    assert(yamux.poll_output(mut c) == Some(hex("000300000000000000000001")))
+    assert(yamux.poll_output(mut c) == None)
+}
+
+@test
+fn go_away_stops_queued_opens() {
+    let mut a = connection(true)
+    let id = result.unwrap(yamux.open_stream(mut a))
+    assert(yamux.send(mut a, id, b"queued") == Ok(6))
+    result.unwrap(yamux.feed(mut a, hex("000300000000000000000000")))
+    assert(yamux.poll_output(mut a) == None)
+    assert(yamux.send(mut a, id, b"more") == Error(Closed))
+    assert(!yamux.uncertain(a, id))
+    result.unwrap(yamux.release(mut a, id))
+}
+
+@test
+fn round_robin_and_control_priority() {
+    let mut a = connection(true)
+    let mut b = connection(false)
+    let first = pair(mut a, mut b)
+    let second = pair(mut a, mut b)
+    assert(yamux.send(mut a, first, b"a") == Ok(1))
+    assert(yamux.send(mut a, second, b"b") == Ok(1))
+    result.unwrap(yamux.feed(mut a, hex("000200010000000012345678")))
+    assert(yamux.poll_output(mut a) == Some(hex("000200020000000012345678")))
+    assert(yamux.poll_output(mut a) == Some(hex("00000000000000010000000161")))
+    assert(yamux.send(mut a, first, b"c") == Ok(1))
+    assert(yamux.poll_output(mut a) == Some(hex("00000000000000030000000162")))
+    assert(yamux.poll_output(mut a) == Some(hex("00000000000000010000000163")))
+}

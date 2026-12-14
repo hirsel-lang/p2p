@@ -1,0 +1,201 @@
+fn store(mut s: Stream, data: Bytes) {
+    if list.is_empty(s.rx) {
+        s.rx = list.with_capacity(WINDOW)
+        list.fill(mut s.rx, WINDOW, 0)
+    }
+    let tail = (s.head + s.buffered) % WINDOW
+    let n = list.len(data)
+    let first = std.order.min(n, WINDOW - tail)
+    list.copy_from_slice(mut s.rx, tail, list.slice(data, 0, first))
+    if first < n {
+        list.copy_from_slice(mut s.rx, 0, list.slice(data, first, n))
+    }
+    s.buffered += n
+}
+
+pub fn recv(mut c: Connection, id: u32, max_bytes: u64) -> Result[Bytes, Error] {
+    if max_bytes == 0 {
+        return Error(Limit)
+    }
+    let i = ready(c, id)?
+    let n = std.order.min(c.streams[i].buffered, max_bytes)
+    if n == 0 && !c.streams[i].remote_fin {
+        return Error(Blocked)
+    }
+    let head = c.streams[i].head
+    let first = std.order.min(n, WINDOW - head)
+    let mut out: Bytes = list.with_capacity(n)
+    list.append(mut out, list.slice(c.streams[i].rx, head, head + first))
+    if n > first {
+        list.append(mut out, list.slice(c.streams[i].rx, 0, n - first))
+    }
+    c.streams[i].buffered -= n
+    c.streams[i].consumed += n
+    c.streams[i].head = (head + n) % WINDOW
+    Ok(take out)
+}
+
+fn session(mut c: Connection, h: Header) -> Result[(), Error] {
+    if h.id != 0 {
+        return Error(Protocol)
+    }
+    if h.kind == 2 {
+        if h.flags == SYN {
+            enqueue(mut c, 2, ACK, 0, h.value)?
+        } else if h.flags == ACK {
+            if c.waiting == Some(h.value) {
+                c.pong = c.waiting
+                c.waiting = None
+            }
+        } else {
+            return Error(Protocol)
+        }
+    } else {
+        if h.flags != 0 || h.value > 2 {
+            return Error(Protocol)
+        }
+        c.received_away = true
+        if h.value != 0 {
+            c.dead = true
+            return Error(Remote(h.value))
+        }
+    }
+    Ok(())
+}
+
+fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
+    let syn = h.flags & SYN != 0
+    let ack = h.flags & ACK != 0
+    let fin = h.flags & FIN != 0
+    let rst = h.flags & RST != 0
+    if h.id == 0 || h.flags > 15 || (syn && ack) || (rst && h.flags != RST) {
+        return Error(Protocol)
+    }
+    let n: u64 = int.widen(h.value)
+    if h.kind == 0 {
+        if n > WINDOW || (rst && n != 0) {
+            return Error(Protocol)
+        }
+        c.left = n
+        c.receiving = 0
+        c.fin = false
+    }
+    if syn {
+        if (h.id % 2 == 1) == c.client || h.id <= c.remote_last {
+            return Error(Protocol)
+        }
+        c.remote_last = h.id
+        if draining(c) || active(c) == c.slots || pending(c, true) == c.pending_max {
+            enqueue(mut c, 1, RST, h.id, 0)?
+            return Ok(())
+        }
+        add(mut c, h.id, true)
+    }
+    let Ok(i) = find(c, h.id) else {
+        return Ok(())
+    }
+    if c.streams[i].reset != None {
+        return Ok(())
+    }
+    if rst {
+        if c.streams[i].pending && c.streams[i].inbound {
+            remove(mut c, i)
+        } else {
+            c.streams[i].reset = Some(h.value)
+            c.streams[i].pending = false
+            c.streams[i].rx = []
+            c.streams[i].tx = []
+            c.streams[i].buffered = 0
+        }
+        return Ok(())
+    }
+    if ack {
+        if c.streams[i].inbound || !c.streams[i].pending {
+            return Error(Protocol)
+        }
+        c.streams[i].pending = false
+    }
+    if h.kind == 1 {
+        if n + c.streams[i].available > 0xffffffff {
+            return Error(Protocol)
+        }
+        c.streams[i].available += n
+    } else {
+        if c.streams[i].remote_fin || n > c.streams[i].credit {
+            return Error(Protocol)
+        }
+        c.streams[i].credit -= n
+        c.receiving = h.id
+        c.fin = fin
+        if n > 0 {
+            return Ok(())
+        }
+    }
+    if fin {
+        c.streams[i].remote_fin = true
+    }
+    Ok(())
+}
+
+fn process(mut c: Connection) -> Result[(), Error] {
+    let version = c.header[0]
+    let h = Header(
+        kind: c.header[1],
+        flags: list.word_be(c.header, 2),
+        id: list.word_be(c.header, 4),
+        value: list.word_be(c.header, 8),
+    )
+    list.clear(mut c.header)
+    if version != 0 || h.kind > 3 {
+        return Error(Protocol)
+    }
+    if h.kind >= 2 {
+        session(mut c, h)
+    } else {
+        stream_header(mut c, h)
+    }
+}
+
+pub fn step(mut c: Connection, data: Bytes, mut at: u64) -> Result[(), Error] {
+    if c.dead {
+        return Error(Closed)
+    }
+    if at > list.len(data) {
+        return Error(Limit)
+    }
+    if c.left == 0 {
+        let n = std.order.min(12 - list.len(c.header), list.len(data) - at)
+        list.append(mut c.header, list.slice(data, at, at + n))
+        at += n
+        if list.len(c.header) < 12 {
+            return Ok(())
+        }
+        if let Error(e) = process(mut c) {
+            if !c.dead {
+                c.failure = true
+            }
+            c.dead = true
+            return Error(e)
+        }
+    }
+    if c.left > 0 && at < list.len(data) {
+        let n = std.order.min(c.left, list.len(data) - at)
+        if let Ok(i) = find(c, c.receiving) {
+            store(mut c.streams[i], list.slice(data, at, at + n))
+            if c.left == n && c.fin {
+                c.streams[i].remote_fin = true
+            }
+        }
+        at += n
+        c.left -= n
+    }
+    Ok(())
+}
+
+pub fn feed(mut c: Connection, data: Bytes) -> Result[(), Error] {
+    let mut at = 0u64
+    while at < list.len(data) {
+        step(mut c, data, mut at)?
+    }
+    Ok(())
+}

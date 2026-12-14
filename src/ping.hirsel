@@ -1,0 +1,25 @@
+pub const PROTOCOL: String = "/ipfs/ping/1.0.0"
+
+pub opaque type Echo {
+    input: wire.Reader
+}
+
+pub fn listener() -> Echo {
+    Echo(input: wire.reader(Ping))
+}
+
+pub fn feed(mut echo: Echo, data: Bytes, mut out: Bytes) -> Result[(), wire.Error] {
+    let mut at = 0u64
+    while let Some(body) = wire.feed(mut echo.input, data, mut at)? {
+        list.append(mut out, body)
+    }
+    Ok(())
+}
+
+pub fn finish(echo: Echo) -> Result[(), wire.Error] {
+    wire.finish(echo.input)
+}
+
+pub fn matches(request: Bytes, reply: Bytes) -> bool {
+    list.len(request) == 32 && request == reply
+}

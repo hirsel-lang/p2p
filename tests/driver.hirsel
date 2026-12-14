@@ -1,0 +1,83 @@
+type Link: send {
+    port: Served[NetOp],
+    network: Net,
+    tasks: Tasks,
+    clock: Clock,
+    plan: std.sim.world.Plan,
+}
+
+fn serve(take link: Link) waits {
+    let Link(port: take port, network, tasks, clock, plan: take initial) = take link
+    let mut plan = take initial
+    let mut sim = std
+        .sim
+        .net
+        .new(std.sim.net.Config(queue_bytes: 256, fragment_bytes: 3, latency_ns: 0))
+    std.sim.net.set_source(mut sim, V4(127, 0, 0, 1))
+    let _ = std.sim.net.serve(tasks, network, sim, mut plan, clock, take port)
+}
+
+fn tick(take initial: std.sim.world.World) waits {
+    let mut world = take initial
+    std.sim.world.run(mut world)
+}
+
+@test
+fn fragmented_tcp(tasks: Tasks) waits {
+    let (take initial, clock) = std.sim.world.new(12, 0, 0)
+    let mut world = take initial
+    let plan = std.sim.world.detach(mut world)
+    let mut ticker = task.spawn(tasks, bytes 65536, take world, tick)
+    let (network, take port) = provide.net(bytes 4096)
+    let mut service = task.spawn(
+        tasks,
+        bytes 4194304,
+        Link(port: take port, network, tasks, clock, plan: take plan),
+        serve,
+    )
+    let until: Until = At(clock, 1000000000)
+    let (take listen, addr) = result.unwrap(host.listen(network, std.net.localhost(0), 1))
+    let mut listener = take listen
+    let socket = result.unwrap(host.connect(network, addr, until))
+    let (take remote, _) = result.unwrap(host.accept(mut listener, until))
+    let (take ar, take aw) = net.split(take socket)
+    let (take br, take bw) = net.split(take remote)
+    let mut client_read = take ar
+    let mut client_write = take aw
+    let mut server_read = take br
+    let mut server_write = take bw
+    let mut a = result.unwrap(yamux.new(true, 524288, 1))
+    let mut b = result.unwrap(yamux.new(false, 524288, 1))
+    let id = result.unwrap(yamux.open_stream(mut a))
+    assert(yamux.send(mut a, id, b"hello") == Ok(5))
+    result.unwrap(yamux.close(mut a, id))
+    result.unwrap(tcp.flush(mut a, mut client_write, until))
+    while yamux.pending(b, true) == 0 {
+        result.unwrap(tcp.pump(mut b, mut server_read, mut server_write, until))
+    }
+    assert(yamux.accept_stream(mut b) == Ok(id))
+    let mut data: Bytes = []
+    loop {
+        match yamux.recv(mut b, id, 8) {
+            Ok(raw) => {
+                if list.is_empty(raw) {
+                    break
+                }
+                list.append(mut data, raw)
+            },
+            Error(
+                Blocked,
+            ) => result.unwrap(tcp.pump(mut b, mut server_read, mut server_write, until)),
+            Error(_) => assert(false),
+        }
+    }
+    assert(data == b"hello")
+    result.unwrap(tcp.flush(mut b, mut server_write, until))
+    while yamux.pending(a, false) > 0 {
+        result.unwrap(tcp.pump(mut a, mut client_read, mut client_write, until))
+    }
+    task.cancel(mut ticker)
+    task.cancel(mut service)
+    let _ = task.join(take service)
+    let _ = task.join(take ticker)
+}

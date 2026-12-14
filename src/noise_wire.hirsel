@@ -1,0 +1,194 @@
+pub const NAME: String = "Noise_XX_25519_ChaChaPoly_SHA256"
+
+pub fn frame(body: Bytes) -> Result[Bytes, wire.Error] {
+    if list.is_empty(body) {
+        return Error(Malformed)
+    }
+    if list.len(body) > 65535 {
+        return Error(TooLarge)
+    }
+    let mut out: Bytes = []
+    list.put_word_be(mut out, (int.narrow(list.len(body)) : u16))
+    list.append(mut out, body)
+    Ok(take out)
+}
+
+pub type Payload {
+    identity_key: Bytes,
+    identity_sig: Bytes,
+    cert_hashes: List[Bytes],
+    stream_muxers: List[String],
+}
+
+fn check(key: Bytes, sig: Bytes) -> Result[(), wire.Error] {
+    let identity = peer_id.decode(key) ?=> |_| Malformed
+    if list.is_empty(sig) || (identity.kind == 1 && list.len(sig) != 64) {
+        return Error(Malformed)
+    }
+    Ok(())
+}
+
+pub fn encode(p: Payload) -> Result[Bytes, wire.Error] {
+    check(p.identity_key, p.identity_sig)?
+    let mut out: Bytes = []
+    wire.put(mut out, 1, p.identity_key, 65535)?
+    wire.put(mut out, 2, p.identity_sig, 65535)?
+    let mut ext: Bytes = []
+    for hash in p.cert_hashes {
+        wire.put(mut ext, 1, hash, 65535)?
+    }
+    for mux in p.stream_muxers {
+        if !multistream.valid(mux) {
+            return Error(Malformed)
+        }
+        wire.put(mut ext, 2, string.as_bytes(mux), 65535)?
+    }
+    if !list.is_empty(ext) {
+        wire.put(mut out, 4, ext, 65535)?
+    }
+    Ok(take out)
+}
+
+fn extensions(mut p: Payload, data: Bytes) -> Result[(), wire.Error] {
+    let mut at = 0u64
+    while at < list.len(data) {
+        let (field, kind, start) = wire.field(data, mut at)?
+        let raw = list.slice(data, start, at)
+        if field <= 2 && kind != 2 {
+            return Error(Malformed)
+        }
+        if field == 1 {
+            list.push(mut p.cert_hashes, clone(raw))
+        }
+        if field == 2 {
+            let mux = wire.text(raw)?
+            if !multistream.valid(mux) {
+                return Error(Malformed)
+            }
+            list.push(mut p.stream_muxers, take mux)
+        }
+    }
+    Ok(())
+}
+
+pub fn decode(data: Bytes) -> Result[Payload, wire.Error] {
+    if list.len(data) > 65535 {
+        return Error(TooLarge)
+    }
+    let mut p = Payload(identity_key: [], identity_sig: [], cert_hashes: [], stream_muxers: [])
+    let mut at = 0u64
+    while at < list.len(data) {
+        let (field, kind, start) = wire.field(data, mut at)?
+        let raw = list.slice(data, start, at)
+        if (field <= 2 || field == 4) && kind != 2 {
+            return Error(Malformed)
+        }
+        match field {
+            1 => {
+                if list.is_empty(raw) || !list.is_empty(p.identity_key) {
+                    return Error(Malformed)
+                }
+                p.identity_key = clone(raw)
+            },
+            2 => {
+                if list.is_empty(raw) || !list.is_empty(p.identity_sig) {
+                    return Error(Malformed)
+                }
+                p.identity_sig = clone(raw)
+            },
+            4 => extensions(mut p, raw)?,
+            _ => (),
+        }
+    }
+    check(p.identity_key, p.identity_sig)?
+    Ok(take p)
+}
+
+pub fn verify_ed25519(p: Payload, expected: Bytes, public_static: Bytes) -> bool {
+    if list.len(public_static) != 32 || !peer_id.verify(expected, p.identity_key) {
+        return false
+    }
+    let Ok(key) = peer_id.decode(p.identity_key) else {
+        return false
+    }
+    let mut message: Bytes = b"noise-libp2p-static-key:"
+    list.append(mut message, public_static)
+    key.kind == 1 && ed25519.verify(key.data, message, p.identity_sig)
+}
+
+pub fn choose_muxer(
+    initiator: List[String],
+    responder: List[String],
+) -> Result[Option[String], wire.Error] {
+    if list.is_empty(initiator) || list.is_empty(responder) {
+        return Ok(None)
+    }
+    for preferred in initiator {
+        for offered in responder {
+            if preferred == offered {
+                return Ok(Some(clone(preferred)))
+            }
+        }
+    }
+    Error(NoCommonProtocol)
+}
+
+pub type Token: key =
+    FirstEphemeral
+    | FirstPayload
+    | SecondEphemeral
+    | SecondStatic
+    | SecondPayload
+    | ThirdStatic
+    | ThirdPayload
+    | Complete
+
+pub opaque type Transcript {
+    h: Bytes,
+    next: Token,
+}
+
+fn mix(mut t: Transcript, value: Bytes) {
+    let mut hash = std.sha256.start()
+    std.sha256.add(mut hash, t.h, 0, list.len(t.h))
+    std.sha256.add(mut hash, value, 0, list.len(value))
+    let digest = std.sha256.finish(hash)
+    t.h = clone(bytebuf.view_inline(digest, 0, 32))
+}
+
+pub fn transcript(prologue: Bytes) -> Transcript {
+    let mut t = Transcript(h: clone(string.as_bytes(NAME)), next: FirstEphemeral)
+    mix(mut t, prologue)
+    take t
+}
+
+pub fn hash(t: Transcript) -> Bytes {
+    clone(t.h)
+}
+
+pub fn next(t: Transcript) -> Token {
+    t.next
+}
+
+pub fn absorb(mut t: Transcript, token: Token, value: Bytes) -> Result[(), wire.Error] {
+    if token != t.next {
+        return Error(Malformed)
+    }
+    let n = list.len(value)
+    let (lo, hi, following): (u64, u64, Token) = match token {
+        FirstEphemeral => (32, 32, FirstPayload),
+        FirstPayload => (0, 65503, SecondEphemeral),
+        SecondEphemeral => (32, 32, SecondStatic),
+        SecondStatic => (48, 48, SecondPayload),
+        SecondPayload => (16, 65455, ThirdStatic),
+        ThirdStatic => (48, 48, ThirdPayload),
+        ThirdPayload => (16, 65487, Complete),
+        Complete => return Error(Malformed),
+    }
+    if n < lo || n > hi {
+        return Error(Malformed)
+    }
+    mix(mut t, value)
+    t.next = following
+    Ok(())
+}

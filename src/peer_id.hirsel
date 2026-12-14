@@ -1,0 +1,126 @@
+pub type Error: key = BadKey | BadPeer
+
+pub type PublicKey {
+    kind: u8,
+    data: Bytes,
+}
+
+fn allowed(kind: u8, data: Bytes) -> bool {
+    match kind {
+        0 | 3 => list.len(data) > 38 && list.len(data) <= 8192,
+        1 => !ed25519.weak_point(data),
+        2 => list.len(data) == 33 && (data[0] == 2 || data[0] == 3),
+        _ => false,
+    }
+}
+
+pub fn encode(key: PublicKey) -> Result[Bytes, Error] {
+    if !allowed(key.kind, key.data) {
+        return Error(BadKey)
+    }
+    let mut out: Bytes = [8, key.kind, 18]
+    bytebuf.append_uleb(mut out, list.len(key.data))
+    list.append(mut out, key.data)
+    Ok(take out)
+}
+
+pub fn decode(data: Bytes) -> Result[PublicKey, Error] {
+    if list.len(data) < 4 || data[0] != 8 || data[2] != 18 {
+        return Error(BadKey)
+    }
+    let mut at = 3u64
+    let n = multiformats.read_varint(data, mut at) ?=> |_| BadKey
+    let raw = list.slice(data, at, list.len(data))
+    if n != list.len(raw) || !allowed(data[1], raw) {
+        return Error(BadKey)
+    }
+    Ok(PublicKey(kind: data[1], data: clone(raw)))
+}
+
+pub fn derive(key: PublicKey) -> Result[Bytes, Error] {
+    let encoded = encode(key)?
+    Ok(
+        multiformats.multihash(
+            if list.len(encoded) <= 42 {
+                0
+            } else {
+                18
+            },
+            encoded,
+        )
+            ?=> |_| BadKey,
+    )
+}
+
+pub fn verify(expected: Bytes, encoded: Bytes) -> bool {
+    let Ok(key) = decode(encoded) else {
+        return false
+    }
+    let Ok(id) = derive(key) else {
+        return false
+    }
+    id == expected
+}
+
+pub fn validate(id: Bytes) -> Result[(), Error] {
+    if list.len(id) > 44 {
+        return Error(BadPeer)
+    }
+    let (code, body) = multiformats.digest(id) ?=> |_| BadPeer
+    if code == 0 && (list.len(body) > 42 || !verify(id, body)) {
+        return Error(BadPeer)
+    }
+    Ok(())
+}
+
+pub fn display(id: Bytes) -> Result[String, Error] {
+    validate(id)?
+    Ok(multiformats.base58btc(id))
+}
+
+fn base32(data: Bytes) -> Result[Bytes, Error] {
+    let mut out: Bytes = []
+    let mut bits = 0u64
+    let mut acc = 0u64
+    for b in data {
+        let v = if b >= 97 && b <= 122 {
+            b - 97
+        } else if b >= 50 && b <= 55 {
+            b - 24
+        } else {
+            return Error(BadPeer)
+        }
+        acc = (acc << 5) | int.widen(v)
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            list.push(mut out, int.truncate(acc >> bits))
+        }
+    }
+    if bits >= 5 || (acc & ((1u64 << bits) - 1)) != 0 {
+        return Error(BadPeer)
+    }
+    Ok(take out)
+}
+
+pub fn parse(text: String) -> Result[Bytes, Error] {
+    let data = string.as_bytes(text)
+    if list.is_empty(data) || list.len(data) > 80 {
+        return Error(BadPeer)
+    }
+    let id = if data[0] == 98 || data[0] == 122 {
+        let cid = if data[0] == 98 {
+            base32(list.slice(data, 1, list.len(data)))?
+        } else {
+            multiformats.unmultibase(text) ?=> |_| BadPeer
+        }
+        if list.len(cid) < 2 || cid[0] != 1 || cid[1] != 114 {
+            return Error(BadPeer)
+        }
+        clone(list.slice(cid, 2, list.len(cid)))
+    } else {
+        multiformats.unbase58btc(text) ?=> |_| BadPeer
+    }
+    validate(id)?
+    Ok(take id)
+}

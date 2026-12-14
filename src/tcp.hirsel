@@ -1,0 +1,40 @@
+fn lost(mut c: yamux.Connection) -> yamux.Error {
+    match yamux.disconnect(mut c) {
+        Ok(()) => Transport,
+        Error(e) => e,
+    }
+}
+
+pub fn flush(
+    mut c: yamux.Connection,
+    mut w: WriteHalf,
+    until: Until,
+) -> Result[(), yamux.Error] waits {
+    while let Some(data) = yamux.poll_output(mut c) {
+        if result.is_err(std.net.send_all(mut w, data, b"", until)) {
+            return Error(lost(mut c))
+        }
+    }
+    Ok(())
+}
+
+pub fn pump(
+    mut c: yamux.Connection,
+    mut r: ReadHalf,
+    mut w: WriteHalf,
+    until: Until,
+) -> Result[(), yamux.Error] waits {
+    flush(mut c, mut w, until)?
+    let mut input: Bytes = list.with_capacity(16384)
+    match host.recv_bounded(mut r, mut input, 16384, until) {
+        Ok(0) => {
+            yamux.disconnect(mut c)?
+            return Error(Closed)
+        },
+        Error(_) => return Error(lost(mut c)),
+        Ok(_) => (),
+    }
+    let received = yamux.feed(mut c, input)
+    flush(mut c, mut w, until)?
+    received
+}
