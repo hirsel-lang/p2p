@@ -2,11 +2,34 @@ pub type Error: key = Malformed | TooLarge | Truncated | WrongPeer | NoCommonPro
 
 pub type Format: key = Token | Identify | Noise | Ping
 
+/// One owned output. Retain it across short writes and readiness changes.
+pub opaque type Writer {
+    data: Bytes,
+    at: u64,
+}
+
+pub fn writer(take data: Bytes) -> Writer {
+    Writer(data: take data, at: 0)
+}
+
+pub fn remaining(w: Writer) -> View[Bytes] in w noalloc {
+    list.slice(w.data, w.at, list.len(w.data))
+}
+
+pub fn advance(mut w: Writer, written: u64) -> Result[(), Error] {
+    if written > list.len(w.data) - w.at {
+        return Error(Malformed)
+    }
+    w.at += written
+    Ok(())
+}
+
 pub opaque type Reader {
     format: Format,
     data: Bytes,
     needed: u64,
     failed: bool,
+    limit: u64,
 }
 
 pub fn reader(format: Format) -> Reader {
@@ -19,7 +42,18 @@ pub fn reader(format: Format) -> Reader {
             0
         },
         failed: false,
+        limit: if format == Token {
+            1024
+        } else {
+            4096
+        },
     )
+}
+
+pkg fn listing_reader() -> Reader {
+    let mut r = reader(Token)
+    r.limit = 4096
+    take r
 }
 
 pub fn finish(r: Reader) -> Result[(), Error] {
@@ -58,7 +92,7 @@ pub fn feed(mut r: Reader, data: Bytes, mut at: u64) -> Result[Option[Bytes], Er
                 r.failed = true
                 return Error(Malformed)
             }
-            if n > 4096 || (r.format == Token && n > 1024) {
+            if n > r.limit {
                 r.failed = true
                 return Error(TooLarge)
             }

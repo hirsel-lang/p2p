@@ -109,6 +109,11 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
         }
         return Ok(())
     }
+    // A normal GoAway abandoned pending opens. Drain even a late Data+ACK
+    // without promoting the stream or dispatching its queued writes.
+    if abandoned(c, i) {
+        return Ok(())
+    }
     if ack {
         if c.streams[i].inbound || !c.streams[i].pending {
             return Error(Protocol)
@@ -116,7 +121,8 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
         c.streams[i].pending = false
     }
     if h.kind == 1 {
-        if n + c.streams[i].available > 0xffffffff {
+        // send reserves credit immediately, but only poll_output dispatches it.
+        if n + c.streams[i].available + list.len(c.streams[i].tx) > 0xffffffff {
             return Error(Protocol)
         }
         c.streams[i].available += n

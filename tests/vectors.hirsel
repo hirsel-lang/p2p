@@ -336,7 +336,9 @@ fn identity_signature() {
     )))
     let mut public = hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
     let id = result.unwrap(multiformats.multihash(0, p.identity_key))
-    assert(noise_wire.verify_ed25519(p, id, public))
+    let encoded = result.unwrap(noise_wire.encode(p))
+    let decoded = result.unwrap(noise_wire.decode(encoded))
+    assert(noise_wire.verify_ed25519(decoded, id, public))
     assert(!noise_wire.verify_ed25519(p, result.unwrap(multiformats.multihash(0, key())), public))
     public[0] ^= 1
     assert(!noise_wire.verify_ed25519(p, id, public))
@@ -389,4 +391,237 @@ fn empty_prologue() {
         noise_wire.hash(t)
             == hex("cedeef651ebb1dbad59664efe85bcd74e7de2a23595c1e1dcbca072f7d2dad7e"),
     )
+}
+
+fn bytes_in_order(n: u64) -> Bytes {
+    let mut raw: Bytes = []
+    for i in 0u64 .. n {
+        list.push(mut raw, int.narrow(i))
+    }
+    take raw
+}
+
+fn resume_frame(format: wire.Format, take encoded: Bytes, chunk: u64) -> Bytes {
+    let mut w = wire.writer(take encoded)
+    let mut r = wire.reader(format)
+    while !list.is_empty(wire.remaining(w)) {
+        let n = std.order.min(chunk, list.len(wire.remaining(w)))
+        let mut at = 0u64
+        let got = result.unwrap(wire.feed(mut r, list.slice(wire.remaining(w), 0, n), mut at))
+        assert(at == n)
+        result.unwrap(wire.advance(mut w, at))
+        if let Some(take body) = take got {
+            assert(list.is_empty(wire.remaining(w)))
+            assert(wire.finish(r) == Ok(()))
+            return take body
+        }
+        assert(wire.finish(r) == Error(Truncated))
+    }
+    assert(false)
+    []
+}
+
+fn negotiate(mut s: multistream.Session, mut input: Bytes, mut out: Bytes, chunk: u64) {
+    let mut w = wire.writer(replace(mut input, []))
+    while !list.is_empty(wire.remaining(w)) {
+        let n = std.order.min(chunk, list.len(wire.remaining(w)))
+        let mut at = 0u64
+        result.unwrap(multistream.feed(mut s, list.slice(wire.remaining(w), 0, n), mut at, mut out))
+        assert(at == n)
+        result.unwrap(wire.advance(mut w, n))
+    }
+}
+
+@test
+fn listing_then_fallback_and_split_varint() {
+    let mut raw: Bytes = []
+    list.fill(mut raw, 127, 97)
+    raw[0] = 47
+    let long = result.unwrap(string.from_utf8(take raw))
+    for chunk in [1u64, 5u64, 17u64] {
+        let mut request: Bytes = []
+        let mut response: Bytes = []
+        let mut dial = result
+            .unwrap(multistream.start_listing(["/x", "/y", clone(long)], mut request))
+        let mut listen = result.unwrap(multistream.start(false, ["/a", clone(long)], mut response))
+        assert(request == b"\x13/multistream/1.0.0\n\x03ls\n")
+        negotiate(mut listen, mut request, mut response, chunk)
+        let mut expected: Bytes = b"\x13/multistream/1.0.0\n\x87\x01\x03/a\n\x80\x01"
+        bytebuf.write(mut expected, long)
+        list.append(mut expected, b"\n\n")
+        assert(response == expected)
+        negotiate(mut dial, mut response, mut request, chunk)
+        assert(multistream.take_listing(mut dial) == Some(["/a", clone(long)]))
+        assert(multistream.take_listing(mut dial) == None)
+        for proposal in [b"\x03/x\n", b"\x03/y\n"] {
+            assert(request == proposal)
+            negotiate(mut listen, mut request, mut response, chunk)
+            assert(response == b"\x03na\n")
+            negotiate(mut dial, mut response, mut request, chunk)
+        }
+        assert(list.len(request) == 130 && request[0] == 128 && request[1] == 1)
+        negotiate(mut listen, mut request, mut response, chunk)
+        negotiate(mut dial, mut response, mut request, chunk)
+        assert(multistream.status(listen) == Selected(clone(long)))
+        assert(multistream.status(dial) == Selected(clone(long)))
+        assert(multistream.finish(dial) == Ok(()))
+    }
+}
+
+@test
+fn optional_listing_and_errors() {
+    let mut out: Bytes = []
+    let mut dial = result.unwrap(multistream.start_listing(["/a"], mut out))
+    list.clear(mut out)
+    fragmented(mut dial, b"\x13/multistream/1.0.0\n\x03na\n", mut out)
+    assert(multistream.take_listing(mut dial) == None && out == b"\x03/a\n")
+    let mut empty = result.unwrap(multistream.start(false, [], mut out))
+    list.clear(mut out)
+    fragmented(mut empty, b"\x13/multistream/1.0.0\n\x03ls\n", mut out)
+    assert(out == b"\x01\n")
+    for bad in ["04032f610a", "05032f61780a", "02800a", "03000a0a", "0180", "8120"] {
+        let mut s = result.unwrap(multistream.start_listing(["/a"], mut out))
+        fragmented(mut s, b"\x13/multistream/1.0.0\n", mut out)
+        let mut at = 0u64
+        assert(result.is_err(multistream.feed(mut s, hex(bad), mut at, mut out)))
+        assert(multistream.finish(s) == Error(Malformed))
+    }
+    let mut listener = result.unwrap(multistream.start(false, ["/a"], mut out))
+    fragmented(mut listener, b"\x13/multistream/1.0.0\n\x80", mut out)
+    assert(multistream.finish(listener) == Error(Truncated))
+}
+
+@test
+fn selected_carry_to_ping() {
+    let mut out: Bytes = []
+    let mut s = result.unwrap(multistream.start(false, [ping.PROTOCOL], mut out))
+    let mut input: Bytes = b"\x13/multistream/1.0.0\n\x11/ipfs/ping/1.0.0\n"
+    let challenge = bytes_in_order(32)
+    list.append(mut input, challenge)
+    let mut at = 0u64
+    result.unwrap(multistream.feed(mut s, input, mut at, mut out))
+    assert(multistream.status(s) == Selected(ping.PROTOCOL))
+    let mut echo = ping.listener()
+    let mut reply: Bytes = []
+    let mut w = wire.writer(clone(list.slice(input, at, list.len(input))))
+    assert(wire.advance(mut w, 33) == Error(Malformed))
+    assert(wire.remaining(w) == challenge)
+    while !list.is_empty(wire.remaining(w)) {
+        result.unwrap(ping.feed(mut echo, list.slice(wire.remaining(w), 0, 1), mut reply))
+        result.unwrap(wire.advance(mut w, 1))
+    }
+    assert(ping.finish(echo) == Ok(()))
+    let mut got = resume_frame(Ping, take reply, 3)
+    assert(ping.matches(challenge, got))
+    got[31] ^= 1
+    assert(!ping.matches(challenge, got))
+}
+
+@test
+fn identify_short_writes_and_unknown_fields() {
+    let peer = result.unwrap(multiformats.multihash(0, key()))
+    let mut m = result.unwrap(identify.decode(message(), peer))
+    m.signed_record = bytes_in_order(137)
+    let framed = result.unwrap(identify.frame(m))
+    assert(framed[0] >= 128 && framed[1] == 1)
+    for chunk in [1u64, 7u64, 43u64] {
+        let raw = resume_frame(Identify, clone(framed), chunk)
+        assert(identify.encode(m) == Ok(clone(raw)))
+        let mut data = hex("4880015100010203040506075a02ffff6501020304")
+        list.append(mut data, raw)
+        let parsed = result.unwrap(identify.decode(data, peer))
+        assert(identify.encode(parsed) == Ok(clone(raw)))
+        assert(result.is_err(identify.decode(list.slice(raw, 0, list.len(raw) - 1), peer)))
+    }
+    let mut large: Bytes = []
+    list.fill(mut large, 4097, 0)
+    assert(result.is_err(identify.decode(large, peer)))
+    for partial in ["81", "80010a", "0201"] {
+        let mut r = wire.reader(Identify)
+        let mut at = 0u64
+        assert(wire.feed(mut r, hex(partial), mut at) == Ok(None))
+        assert(wire.finish(r) == Error(Truncated))
+    }
+}
+
+@test
+fn public_xx_wire_messages() {
+    let mut t = noise_wire.transcript([])
+    for (
+        n,
+        digest,
+    ) in [
+        (32u64, "46c30bc8d785f20c0eff6405aa736911e7f7d262cfa8ffc258c397ab6ca75678"),
+        (111u64, "ac2c957e8ab8e408efbd33aa70e5599ef3b9cb9bdd0f2fb5de76e5f75a58d77a"),
+        (75u64, "eca6d4ba5f0ae457d3018a10d6f1b26c1ae8de3bf5c85387d767c13a1224dc95"),
+    ] {
+        let before = noise_wire.hash(t)
+        let minimum = if n == 32 {
+            32u64
+        } else if n == 111 {
+            96u64
+        } else {
+            64u64
+        }
+        assert(noise_wire.absorb_message(mut t, bytes_in_order(minimum - 1)) == Error(Malformed))
+        if n == 32 {
+            assert(noise_wire.absorb_message(mut t, bytes_in_order(33)) == Error(Malformed))
+        }
+        assert(noise_wire.hash(t) == before)
+        let body = bytes_in_order(n)
+        let raw = resume_frame(Noise, result.unwrap(noise_wire.frame(body)), 1)
+        assert(raw == body)
+        result.unwrap(noise_wire.absorb_message(mut t, raw))
+        assert(noise_wire.hash(t) == hex(digest))
+    }
+    assert(noise_wire.next(t) == Complete)
+    assert(noise_wire.absorb_message(mut t, bytes_in_order(32)) == Error(Malformed))
+}
+
+@test
+fn noise_frame_and_payload_refusals() {
+    for partial in ["00", "0001", "0020010203", "ffff00"] {
+        let mut r = wire.reader(Noise)
+        let mut at = 0u64
+        assert(wire.feed(mut r, hex(partial), mut at) == Ok(None))
+        assert(wire.finish(r) == Error(Truncated))
+    }
+    let mut r = wire.reader(Noise)
+    let mut at = 0u64
+    assert(wire.feed(mut r, [0, 0], mut at) == Error(Malformed))
+    assert(wire.finish(r) == Error(Malformed))
+    assert(noise_wire.frame([]) == Error(Malformed))
+    for suffix in ["0a0101", "120101", "22021203", "2000", "0a80"] {
+        let mut data = payload()
+        list.append(mut data, hex(suffix))
+        assert(result.is_err(noise_wire.decode(data)))
+    }
+    let mut data: Bytes = []
+    list.fill(mut data, 65535, 91)
+    assert(resume_frame(Noise, result.unwrap(noise_wire.frame(data)), 1021) == data)
+    list.push(mut data, 1)
+    assert(result.is_err(noise_wire.decode(data)))
+    let mut t = noise_wire.transcript([])
+    assert(noise_wire.absorb_message(mut t, data) == Error(TooLarge))
+}
+
+@test
+fn listing_is_bounded_independently_of_tokens() {
+    let mut raw: Bytes = []
+    list.fill(mut raw, 1023, 97)
+    raw[0] = 47
+    let long = result.unwrap(string.from_utf8(take raw))
+    let mut out: Bytes = []
+    let mut request: Bytes = []
+    let mut dial = result.unwrap(multistream.start_listing(["/a"], mut request))
+    let mut s = result.unwrap(multistream.start(false, [clone(long)], mut out))
+    negotiate(mut s, mut request, mut out, 1)
+    negotiate(mut dial, mut out, mut request, 13)
+    assert(multistream.take_listing(mut dial) == Some([clone(long)]))
+    let large: List[String] = [clone(long), clone(long), clone(long), clone(long)]
+    let mut other = result.unwrap(multistream.start(false, large, mut out))
+    list.clear(mut out)
+    fragmented(mut other, b"\x13/multistream/1.0.0\n\x03ls\n", mut out)
+    assert(out == b"\x03na\n")
+    assert(multistream.status(other) == Negotiating)
 }

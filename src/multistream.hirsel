@@ -8,6 +8,8 @@ pub opaque type Session {
     current: u64,
     phase: Status,
     input: wire.Reader,
+    asking: bool,
+    listing: Option[List[String]],
 }
 
 pkg fn valid(s: String) -> bool {
@@ -25,6 +27,23 @@ fn write(mut out: Bytes, text: String) {
 }
 
 pub fn start(dialer: bool, protocols: List[String], mut out: Bytes) -> Result[Session, wire.Error] {
+    begin(dialer, false, protocols, mut out)
+}
+
+pub fn start_listing(protocols: List[String], mut out: Bytes) -> Result[Session, wire.Error] {
+    begin(true, true, protocols, mut out)
+}
+
+pub fn take_listing(mut s: Session) -> Option[List[String]] {
+    replace(mut s.listing, None)
+}
+
+fn begin(
+    dialer: bool,
+    asking: bool,
+    protocols: List[String],
+    mut out: Bytes,
+) -> Result[Session, wire.Error] {
     if dialer && list.is_empty(protocols) {
         return Error(NoCommonProtocol)
     }
@@ -34,7 +53,9 @@ pub fn start(dialer: bool, protocols: List[String], mut out: Bytes) -> Result[Se
         }
     }
     write(mut out, HEADER)
-    if dialer {
+    if asking {
+        write(mut out, "ls")
+    } else if dialer {
         write(mut out, protocols[0])
     }
     Ok(Session(
@@ -43,6 +64,8 @@ pub fn start(dialer: bool, protocols: List[String], mut out: Bytes) -> Result[Se
         current: 0,
         phase: Header,
         input: wire.reader(Token),
+        asking: asking,
+        listing: None,
     ))
 }
 
@@ -50,7 +73,52 @@ pub fn status(s: Session) -> Status {
     clone(s.phase)
 }
 
+fn write_listing(protocols: List[String], mut out: Bytes) {
+    let mut body: Bytes = []
+    for p in protocols {
+        write(mut body, p)
+        if list.len(body) >= 4096 {
+            write(mut out, "na")
+            return
+        }
+    }
+    list.push(mut body, 10)
+    bytebuf.append_uleb(mut out, list.len(body))
+    list.append(mut out, body)
+}
+
+fn read_listing(raw: Bytes) -> Result[List[String], wire.Error] {
+    let mut protocols: List[String] = []
+    let mut at = 0u64
+    let end = list.len(raw) - 1
+    if raw[end] != 10 {
+        return Error(Malformed)
+    }
+    while at < end {
+        let n = multiformats.read_varint(raw, mut at) ?=> |_| Malformed
+        if n < 3 || n > 1024 || at > end || n > end - at || raw[at + n - 1] != 10 {
+            return Error(Malformed)
+        }
+        let p = wire.text(list.slice(raw, at, at + n - 1))?
+        if !valid(p) || p == HEADER {
+            return Error(Malformed)
+        }
+        list.push(mut protocols, take p)
+        at += n
+    }
+    Ok(take protocols)
+}
+
 fn token(mut s: Session, raw: Bytes, mut out: Bytes) -> Result[(), wire.Error] {
+    if s.phase == Negotiating && s.asking {
+        if raw != b"na\n" {
+            s.listing = Some(read_listing(raw)?)
+        }
+        s.asking = false
+        s.input = wire.reader(Token)
+        write(mut out, s.protocols[0])
+        return Ok(())
+    }
     let n = list.len(raw)
     if n < 2 || raw[n - 1] != 10 || list.find_byte(raw, 0, n - 1, 10) != None {
         return Error(Malformed)
@@ -63,6 +131,9 @@ fn token(mut s: Session, raw: Bytes, mut out: Bytes) -> Result[(), wire.Error] {
             return Error(Malformed)
         }
         s.phase = Negotiating
+        if s.asking {
+            s.input = wire.listing_reader()
+        }
     } else if s.dialer {
         if text == s.protocols[s.current] {
             s.phase = Selected(clone(text))
@@ -76,6 +147,8 @@ fn token(mut s: Session, raw: Bytes, mut out: Bytes) -> Result[(), wire.Error] {
         } else {
             return Error(Malformed)
         }
+    } else if text == "ls" {
+        write_listing(s.protocols, mut out)
     } else {
         for p in s.protocols {
             if p == text {
@@ -109,4 +182,13 @@ pub fn feed(mut s: Session, data: Bytes, mut at: u64, mut out: Bytes) -> Result[
         }
     }
     Ok(())
+}
+
+pub fn finish(s: Session) -> Result[(), wire.Error] {
+    match s.phase {
+        Selected(_) => Ok(()),
+        Unavailable => Error(NoCommonProtocol),
+        Failed => Error(Malformed),
+        _ => Error(Truncated),
+    }
 }

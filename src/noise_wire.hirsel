@@ -192,3 +192,38 @@ pub fn absorb(mut t: Transcript, token: Token, value: Bytes) -> Result[(), wire.
     t.next = following
     Ok(())
 }
+
+/// Absorb one complete libp2p XX wire body, excluding the length prefix.
+/// Validate the entire layout before advancing the public transcript.
+/// Encrypted fields remain opaque. This does not authenticate a peer.
+pub fn absorb_message(mut t: Transcript, body: Bytes) -> Result[(), wire.Error] {
+    let n = list.len(body)
+    if n > 65535 {
+        return Error(TooLarge)
+    }
+    match t.next {
+        FirstEphemeral => {
+            if n != 32 {
+                return Error(Malformed)
+            }
+            absorb(mut t, FirstEphemeral, body)?
+            absorb(mut t, FirstPayload, [])
+        },
+        SecondEphemeral => {
+            if n < 96 {
+                return Error(Malformed)
+            }
+            absorb(mut t, SecondEphemeral, list.slice(body, 0, 32))?
+            absorb(mut t, SecondStatic, list.slice(body, 32, 80))?
+            absorb(mut t, SecondPayload, list.slice(body, 80, n))
+        },
+        ThirdStatic => {
+            if n < 64 {
+                return Error(Malformed)
+            }
+            absorb(mut t, ThirdStatic, list.slice(body, 0, 48))?
+            absorb(mut t, ThirdPayload, list.slice(body, 48, n))
+        },
+        _ => Error(Malformed),
+    }
+}
