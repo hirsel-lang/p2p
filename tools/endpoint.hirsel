@@ -1,0 +1,298 @@
+// One scenario per connection. Bound each read independently of TCP segmentation.
+type Link {
+    r: ReadHalf,
+    w: WriteHalf,
+    until: Until,
+}
+
+fn read(mut io: Link, size: u64) -> Bytes waits {
+    let mut data: Bytes = []
+    assert(result.unwrap(std.net.read_exact(mut io.r, mut data, size, io.until)))
+    take data
+}
+
+fn write(mut io: Link, data: Bytes) waits {
+    result.unwrap(std.net.send_all(mut io.w, data, b"", io.until))
+}
+
+// Both roles process ls and two refusals one byte at a time. Deliberately
+// deliver the entire final token and the first application bytes in one feed.
+fn select_protocol(mut io: Link, client: bool, protocol: String, extra: u64) -> Bytes waits {
+    let mut out: Bytes = []
+    let mut s = if client {
+        result.unwrap(p2p.multistream.start_listing(["/a", "/b", clone(protocol)], mut out))
+    } else {
+        result.unwrap(p2p.multistream.start(false, [clone(protocol)], mut out))
+    }
+    write(mut io, out)
+    for i in 0u64 .. 3 {
+        list.clear(mut out)
+        while list.is_empty(out) {
+            let mut at = 0u64
+            result.unwrap(p2p.multistream.feed(mut s, read(mut io, 1), mut at, mut out))
+            assert(at == 1)
+        }
+        if client && i == 0 {
+            assert(p2p.multistream.take_listing(mut s) == Some([clone(protocol)]))
+        }
+        write(mut io, out)
+    }
+    list.clear(mut out)
+    let input = read(mut io, string.byte_len(protocol) + 2 + extra)
+    let mut at = 0u64
+    result.unwrap(p2p.multistream.feed(mut s, input, mut at, mut out))
+    assert(p2p.multistream.status(s) == Selected(clone(protocol)))
+    result.unwrap(p2p.multistream.finish(s))
+    assert(at + extra == list.len(input))
+    write(mut io, out)
+    clone(list.slice(input, at, list.len(input)))
+}
+
+fn ping(mut io: Link, client: bool) waits {
+    if client {
+        let _ = select_protocol(mut io, true, p2p.ping.PROTOCOL, 0)
+        let challenge = b"0123456789abcdef0123456789abcdef"
+        write(mut io, challenge)
+        let mut reader = p2p.wire.reader(Ping)
+        for i in 0u64 .. 32 {
+            let mut at = 0u64
+            let reply = result.unwrap(p2p.wire.feed(mut reader, read(mut io, 1), mut at))
+            if i == 31 {
+                assert(p2p.ping.matches(challenge, option.unwrap(take reply)))
+            } else {
+                assert(reply == None)
+            }
+        }
+        result.unwrap(p2p.wire.finish(reader))
+    } else {
+        let prefix = select_protocol(mut io, false, p2p.ping.PROTOCOL, 5)
+        let mut echo = p2p.ping.listener()
+        let mut out: Bytes = []
+        result.unwrap(p2p.ping.feed(mut echo, prefix, mut out))
+        for i in 5u64 .. 32 {
+            assert(list.is_empty(out))
+            result.unwrap(p2p.ping.feed(mut echo, read(mut io, 1), mut out))
+        }
+        result.unwrap(p2p.ping.finish(echo))
+        write(mut io, out)
+    }
+}
+
+// RFC 8032 section 7.1, test 1, public half only.
+fn public_key() -> Bytes {
+    let mut key: Bytes = []
+    assert(std.hex.decode(
+        mut key,
+        b"08011220d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    ))
+    take key
+}
+
+fn identify(mut io: Link, client: bool, wrong: bool, out: Stdout) waits {
+    if !client {
+        let _ = select_protocol(mut io, false, p2p.identify.PROTOCOL, 0)
+        let mut m = p2p.identify.empty()
+        m.public_key = public_key()
+        m.protocols = [p2p.ping.PROTOCOL, p2p.identify.PROTOCOL]
+        m.agent_version = "synthetic/1"
+        write(mut io, result.unwrap(p2p.identify.frame(m)))
+        return
+    }
+    let mut chunk = select_protocol(mut io, true, p2p.identify.PROTOCOL, 5)
+    let mut reader = p2p.wire.reader(Identify)
+    let mut peer: Bytes = [0, 36]
+    list.append(mut peer, public_key())
+    loop {
+        let mut at = 0u64
+        let body = result.unwrap(p2p.wire.feed(mut reader, chunk, mut at))
+        assert(at == list.len(chunk))
+        if let Some(raw) = body {
+            let parsed = p2p.identify.decode(raw, peer)
+            if wrong {
+                let Error(WrongPeer) = parsed else {
+                    assert(false)
+                    return
+                }
+            } else {
+                let m = result.unwrap(take parsed)
+                assert(m.public_key == public_key())
+                // Identify is one-way. Return the canonical round trip off the wire.
+                result.unwrap(stdout.write_bytes(out, result.unwrap(p2p.identify.frame(m))))
+            }
+            break
+        }
+        chunk = read(mut io, 1)
+    }
+    result.unwrap(p2p.wire.finish(reader))
+}
+
+fn flush(mut io: Link, mut c: p2p.yamux.Connection) waits {
+    result.unwrap(p2p.tcp.flush(mut c, mut io.w, io.until))
+}
+
+fn split(mut io: Link, mut c: p2p.yamux.Connection, n: u64) waits {
+    for i in 0u64 .. n {
+        result.unwrap(p2p.yamux.feed(mut c, read(mut io, 1)))
+    }
+}
+
+fn interleave(mut io: Link, mut c: p2p.yamux.Connection) waits {
+    let local = result.unwrap(p2p.yamux.open_stream(mut c))
+    flush(mut io, mut c)
+    // Two peer SYNs, our ACK, then alternating data on all three streams.
+    split(mut io, mut c, 36)
+    let a = result.unwrap(p2p.yamux.accept_stream(mut c))
+    let b = result.unwrap(p2p.yamux.accept_stream(mut c))
+    assert(p2p.yamux.pending(c, false) == 0)
+    flush(mut io, mut c)
+    split(mut io, mut c, 13 * 5)
+    assert(p2p.yamux.recv(mut c, a, 8) == Ok(b"ac"))
+    assert(p2p.yamux.recv(mut c, b, 8) == Ok(b"bd"))
+    assert(p2p.yamux.recv(mut c, local, 8) == Ok(b"z"))
+    assert(p2p.yamux.recv(mut c, a, 1) == Ok([]))
+    assert(p2p.yamux.recv(mut c, b, 1) == Error(Blocked))
+    assert(p2p.yamux.send(mut c, a, b"after") == Ok(5))
+    result.unwrap(p2p.yamux.close(mut c, a))
+    result.unwrap(p2p.yamux.close(mut c, b))
+    flush(mut io, mut c)
+    assert(p2p.yamux.send(mut c, b, b"x") == Error(Closed))
+    split(mut io, mut c, 16 + 12)
+    assert(p2p.yamux.recv(mut c, b, 8) == Ok(b"last"))
+    assert(p2p.yamux.recv(mut c, b, 1) == Ok([]))
+    assert(p2p.yamux.recv(mut c, local, 8) == Error(Reset(0)))
+    assert(p2p.yamux.send(mut c, local, b"x") == Error(Reset(0)))
+    for id in [local, a, b] {
+        result.unwrap(p2p.yamux.release(mut c, id))
+    }
+    assert(p2p.yamux.active(c) == 0)
+}
+
+fn window(mut io: Link, mut c: p2p.yamux.Connection) waits {
+    let id = result.unwrap(p2p.yamux.open_stream(mut c))
+    flush(mut io, mut c)
+    split(mut io, mut c, 12)
+    let mut block: Bytes = []
+    for i in 0u64 .. 16 {
+        list.clear(mut block)
+        list.fill(mut block, 16384, int.narrow(65 + i))
+        assert(p2p.yamux.send(mut c, id, block) == Ok(16384))
+        flush(mut io, mut c)
+    }
+    assert(p2p.yamux.send(mut c, id, b"next") == Error(Blocked))
+    split(mut io, mut c, 12)
+    result.unwrap(p2p.yamux.ping(mut c, 123))
+    flush(mut io, mut c)
+    split(mut io, mut c, 12)
+    assert(p2p.yamux.take_pong(mut c) == Some(123))
+    assert(p2p.yamux.send(mut c, id, b"next") == Error(Blocked))
+    split(mut io, mut c, 12)
+    assert(p2p.yamux.send(mut c, id, b"next") == Ok(3))
+    flush(mut io, mut c)
+    // Exhaust the opposite direction too. Reading three bytes funds exactly three.
+    split(mut io, mut c, 12)
+    for i in 0u64 .. 16 {
+        result.unwrap(p2p.yamux.feed(mut c, read(mut io, 16384)))
+    }
+    assert(p2p.yamux.poll_output(mut c) == None)
+    assert(p2p.yamux.recv(mut c, id, 3) == Ok(b"aaa"))
+    flush(mut io, mut c)
+    split(mut io, mut c, 15)
+    let mut expected: Bytes = []
+    list.fill(mut expected, 16381, 97)
+    for i in 1u64 .. 16 {
+        list.fill(mut expected, 16384, int.narrow(97 + i))
+    }
+    list.append(mut expected, b"end")
+    assert(p2p.yamux.recv(mut c, id, 262144) == Ok(take expected))
+    assert(p2p.yamux.recv(mut c, id, 1) == Ok([]))
+}
+
+fn go_away(mut io: Link, mut c: p2p.yamux.Connection) waits {
+    let live = result.unwrap(p2p.yamux.open_stream(mut c))
+    let opening = result.unwrap(p2p.yamux.open_stream(mut c))
+    flush(mut io, mut c)
+    split(mut io, mut c, 12)
+    assert(p2p.yamux.send(mut c, opening, b"queued") == Ok(6))
+    split(mut io, mut c, 12 + 13)
+    assert(p2p.yamux.open_stream(mut c) == Error(Closed))
+    assert(p2p.yamux.pending(c, false) == 1)
+    assert(p2p.yamux.recv(mut c, opening, 1) == Error(Closed))
+    assert(p2p.yamux.send(mut c, opening, b"x") == Error(Closed))
+    assert(p2p.yamux.poll_output(mut c) == None)
+    split(mut io, mut c, 12)
+    assert(p2p.yamux.accept_stream(mut c) == Error(Blocked))
+    assert(p2p.yamux.send(mut c, live, b"drain") == Ok(5))
+    result.unwrap(p2p.yamux.close(mut c, live))
+    flush(mut io, mut c)
+    result.unwrap(p2p.yamux.go_away(mut c))
+    flush(mut io, mut c)
+}
+
+fn invalid(mut io: Link, mut c: p2p.yamux.Connection, name: String) waits {
+    if name == "overflow" {
+        let id = result.unwrap(p2p.yamux.open_stream(mut c))
+        flush(mut io, mut c)
+        assert(p2p.yamux.send(mut c, id, b"x") == Ok(1))
+        split(mut io, mut c, 12)
+    } else {
+        assert(name == "version" || name == "parity" || name == "credit")
+    }
+    split(mut io, mut c, 11)
+    assert(p2p.yamux.feed(mut c, read(mut io, 1)) == Error(Protocol))
+    flush(mut io, mut c)
+    assert(p2p.yamux.open_stream(mut c) == Error(Closed))
+}
+
+fn noise_size(mut io: Link) waits {
+    // A u16 cannot encode 65536. Check the wrapped prefix on input and
+    // the actual over-limit body at the outbound framing boundary.
+    let mut reader = p2p.wire.reader(Noise)
+    let mut at = 0u64
+    assert(p2p.wire.feed(mut reader, read(mut io, 2), mut at) == Error(Malformed))
+    let raw = read(mut io, 65536)
+    assert(p2p.noise_wire.frame(raw) == Error(TooLarge))
+    let legal = result.unwrap(p2p.noise_wire.frame(list.slice(raw, 0, 65535)))
+    write(mut io, legal)
+}
+
+pub fn main(n: Net, argv: Args, out: Stdout, clock: Clock) -> Result[(), Exit] waits {
+    let name = option.unwrap(args.get(argv, 0))
+    let address = option.unwrap(args.get(argv, 1))
+    let client = address != "listen"
+    let until: Until = At(clock, host.mono_ns(clock) + 10000000000)
+    let socket = if client {
+        result.unwrap(host.connect(n, result.unwrap(std.net.parse_addr(address)), until))
+    } else {
+        let (take l, bound) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+        let mut listener = take l
+        let _ = stdout.write(out, "\(bound.port)\n")
+        let (take conn, _) = result.unwrap(host.accept(mut listener, until))
+        take conn
+    }
+    let (take rh, take wh) = net.split(take socket)
+    let mut io = Link(r: take rh, w: take wh, until)
+    if name == "ping" {
+        ping(mut io, client)
+    } else if name == "identify" || name == "wrong_peer" {
+        identify(mut io, client, name == "wrong_peer", out)
+    } else if name == "noise_size" {
+        noise_size(mut io)
+    } else {
+        let mut c = result.unwrap(p2p.yamux.new(client, 2097152, 4))
+        if name == "multistream" {
+            let prefix = select_protocol(mut io, client, p2p.yamux.PROTOCOL, 5)
+            result.unwrap(p2p.yamux.feed(mut c, prefix))
+            split(mut io, mut c, 7)
+            flush(mut io, mut c)
+        } else if name == "interleave" {
+            interleave(mut io, mut c)
+        } else if name == "window" {
+            window(mut io, mut c)
+        } else if name == "go_away" {
+            go_away(mut io, mut c)
+        } else {
+            invalid(mut io, mut c, name)
+        }
+    }
+    Ok(())
+}

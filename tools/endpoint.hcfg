@@ -1,0 +1,13 @@
+pkg_v1.Package(
+    name: "local/interop",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("endpoint.hirsel", "endpoint")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("p2p", Path(package: "hirsel.ai/p2p", major: 1, path: "../p2p", authority: [Net])),
+    ],
+    program: Some(Program(module: Some("endpoint"))),
+    build: Some(Build(root_limit: Some(16777216), workers: Some(1))),
+)
