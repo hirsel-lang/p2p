@@ -1,0 +1,32 @@
+name: Package laws
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '26 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  laws:
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
+    with:
+      tests: |-
+        . --grant Tasks
+      required: |-
+        hirsel.ai/p2p@1/vectors/addresses
+      floors: '{". --grant Tasks":40}'
+      corpus: |-
+        . --grant Tasks --exact hirsel.ai/p2p@1/vectors/addresses
+      corpus-required: |-
+        hirsel.ai/p2p@1/vectors/addresses
+      corpus-floors: '{". --grant Tasks --exact hirsel.ai/p2p@1/vectors/addresses":1}'
