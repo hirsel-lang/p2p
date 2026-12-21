@@ -9,44 +9,18 @@ import argparse
 import collections
 import itertools
 from pathlib import Path
-import shutil
 import socket
 import struct
 import subprocess
-import tempfile
 import traceback
 
 
-ROOT = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 TIMEOUT = 12
 HEADER = b"/multistream/1.0.0"
 MUX = b"/yamux/1.0.0"
 PING = b"/ipfs/ping/1.0.0"
 IDENTIFY = b"/ipfs/id/1.0.0"
-
-
-def build(hirsel, work, backend):
-    # The package stays a library. Only the temporary workspace has a Net grant.
-    (work / "hirsel.hdata").write_text('pkg_v1.Workspace(members: ["p2p", "tools"])\n')
-    package = work / "p2p"
-    package.mkdir()
-    shutil.copyfile(ROOT / "hirsel.hdata", package / "hirsel.hdata")
-    for tree in ("src", "tests"):
-        shutil.copytree(ROOT / tree, package / tree)
-    tools = work / "tools"
-    tools.mkdir()
-    shutil.copyfile(ROOT / "tools/endpoint.hdata", tools / "hirsel.hdata")
-    shutil.copyfile(ROOT / "tools/endpoint.hirsel", tools / "endpoint.hirsel")
-    exe = work / "endpoint"
-    subprocess.run(
-        [hirsel, "build", "tools", "--offline", "--backend", backend,
-         "--grant", "Clock", "--grant", "Stdout",
-         "--grant", "Net=Connect 127.0.0.1/32 1-65535;Listen 127.0.0.1/32 0-65535",
-         "-o", exe],
-        cwd=work, check=True,
-    )
-    return exe
 
 
 def exact(sock, size):
@@ -279,8 +253,7 @@ def run(exe, name, test, dialer):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--hirsel", default="hirsel")
-    parser.add_argument("--backend", choices=("direct",), default="direct")
+    parser.add_argument("endpoint", type=Path)
     args = parser.parse_args()
     if not __debug__:
         parser.error("assertions must be enabled")
@@ -293,25 +266,24 @@ def main():
     }
     passed = collections.Counter()
     failed = collections.Counter()
-    with tempfile.TemporaryDirectory(prefix="interop-") as tmp:
-        exe = build(args.hirsel, Path(tmp), args.backend)
-        for group, tests in cases.items():
-            for case in tests:
-                name, test = (case, invalid) if isinstance(case, str) else (case.__name__, case)
-                for dialer in ([False] if case is wrong_peer else [True, False]):
-                    role = "dialer" if dialer else "listener"
-                    try:
-                        run(exe, name, test, dialer)
-                    except Exception:
-                        failed[group] += 1
-                        print(f"FAIL {name} Python {role}", flush=True)
-                        traceback.print_exc()
-                    else:
-                        passed[group] += 1
-                        print(f"PASS {name} Python {role}", flush=True)
+    exe = args.endpoint.resolve(strict=True)
+    for group, tests in cases.items():
+        for case in tests:
+            name, test = (case, invalid) if isinstance(case, str) else (case.__name__, case)
+            for dialer in ([False] if case is wrong_peer else [True, False]):
+                role = "dialer" if dialer else "listener"
+                try:
+                    run(exe, name, test, dialer)
+                except Exception:
+                    failed[group] += 1
+                    print(f"FAIL {name} Python {role}", flush=True)
+                    traceback.print_exc()
+                else:
+                    passed[group] += 1
+                    print(f"PASS {name} Python {role}", flush=True)
     for group in cases:
         print(f"{group}: {passed[group]} passed, {failed[group]} failed")
-    print(f"{args.backend}: {sum(passed.values())} passed, {sum(failed.values())} failed")
+    print(f"Direct: {sum(passed.values())} passed, {sum(failed.values())} failed")
     return int(bool(failed))
 
 

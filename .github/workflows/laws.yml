@@ -30,3 +30,6 @@ jobs:
       corpus-required: |-
         hirsel.ai/p2p@1/vectors/addresses
       corpus-floors: '{". --grant Tasks --exact hirsel.ai/p2p@1/vectors/addresses":1}'
+      checks: |
+        hirsel build tools --frozen --grant Clock --grant Stdout --grant 'Net=Connect 127.0.0.1/32 1-65535;Listen 127.0.0.1/32 0-65535' -o endpoint
+        python3 -I tools/interop_synthetic_peer.py endpoint

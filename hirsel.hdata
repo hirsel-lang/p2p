@@ -1,4 +1,4 @@
-pkg_v1.Package(
+pkg_v1.Workspace(members: ["tools"], root_package: Some(Package(
     name: "hirsel.ai/p2p",
     version: "1.0.0",
     min_hirsel: "0.6.0",
@@ -30,4 +30,4 @@ pkg_v1.Package(
         grants: [Tasks],
         runs: [],
     )),
-)
+)))

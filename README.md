@@ -46,7 +46,7 @@ Live XX stops before the first agreement. The missing operations must keep every
 
 ## Offline evidence
 
-Run `hirsel check --frozen`, `hirsel fmt --check .` and `hirsel test --frozen --rerun --all --backend direct`. Only the simulated TCP test requires Tasks. No real network grants are needed.
+Run `hirsel check --frozen`, `hirsel fmt --check .` and `hirsel test --frozen --rerun --all --grant Tasks -j 2`. Only the simulated TCP test requires Tasks. No real network grants are needed.
 
 * [libp2p specs](https://github.com/libp2p/specs/tree/5f432e114507f910297e3c1093c0b9e0eed9a1f6) supply four public keys, PeerId examples, the Yamux header layout and Noise schema. The key hashes use independent SHA-256 expectations. [Multiaddr codes](https://github.com/multiformats/multiaddr/blob/7a0710a4a2a425f9280a148561a3ff5af80aa2f5/protocols.csv) determine the address fixtures.
 * Yamux frames and the [Identify](https://github.com/libp2p/go-libp2p/blob/5ab8b55a7ce45e68d1b568c73ba762a0f266e2c5/p2p/protocol/identify/pb/identify.proto) and [Noise](https://github.com/libp2p/go-libp2p/blob/5ab8b55a7ce45e68d1b568c73ba762a0f266e2c5/p2p/security/noise/pb/payload.proto) protobuf fixtures were assembled independently from the pinned layouts. The sequential-byte signature exercises framing only. The separate signature fixture was signed offline with Python cryptography Ed25519 over the domain prefix and RFC 7748 Alice public key. Only public values are retained.
@@ -55,7 +55,14 @@ Run `hirsel check --frozen`, `hirsel fmt --check .` and `hirsel test --frozen --
 
 ## Synthetic loopback interoperability
 
-From the package root, run `python3 tools/interop_synthetic_peer.py --hirsel /absolute/path/to/hirsel`. The script uses Python 3's standard library and builds the Hirsel endpoint offline in a temporary workspace with a copy of this package as its path dependency. Only the endpoint receives a loopback Net grant. Each case opens a fresh TCP connection on 127.0.0.1 with a kernel-assigned port.
+From the package root, build the local endpoint and run the independent peer.
+
+```sh
+hirsel build tools --frozen --grant Clock --grant Stdout --grant 'Net=Connect 127.0.0.1/32 1-65535;Listen 127.0.0.1/32 0-65535' -o endpoint
+python3 tools/interop_synthetic_peer.py endpoint
+```
+
+Only the endpoint receives a loopback Net grant. Each case opens a fresh TCP connection on 127.0.0.1 with a kernel-assigned port.
 
 The Python peer encodes public wire formats independently. Both roles exercise multistream listing and fallback, split Ping and Identify, and [Yamux](https://github.com/hashicorp/yamux/blob/master/spec.md) stream and connection control. The endpoint forces one-byte reads for small frames and combines selection with the first five payload bytes in a single feed where applicable. This keeps the split and over-read checks independent of TCP packet boundaries. The Identify receiver returns its re-encoding on stdout so that the protocol stays one-way.
 
