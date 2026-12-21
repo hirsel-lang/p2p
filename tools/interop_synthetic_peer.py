@@ -28,15 +28,15 @@ IDENTIFY = b"/ipfs/id/1.0.0"
 
 def build(hirsel, work, backend):
     # The package stays a library. Only the temporary workspace has a Net grant.
-    (work / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["p2p", "tools"])\n')
+    (work / "hirsel.hdata").write_text('pkg_v1.Workspace(members: ["p2p", "tools"])\n')
     package = work / "p2p"
     package.mkdir()
-    shutil.copyfile(ROOT / "hirsel.hcfg", package / "hirsel.hcfg")
+    shutil.copyfile(ROOT / "hirsel.hdata", package / "hirsel.hdata")
     for tree in ("src", "tests"):
         shutil.copytree(ROOT / tree, package / tree)
     tools = work / "tools"
     tools.mkdir()
-    shutil.copyfile(ROOT / "tools/endpoint.hcfg", tools / "hirsel.hcfg")
+    shutil.copyfile(ROOT / "tools/endpoint.hdata", tools / "hirsel.hdata")
     shutil.copyfile(ROOT / "tools/endpoint.hirsel", tools / "endpoint.hirsel")
     exe = work / "endpoint"
     subprocess.run(
@@ -280,7 +280,7 @@ def run(exe, name, test, dialer):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hirsel", default="hirsel")
-    parser.add_argument("--backend", choices=("cranelift", "llvm"), default="cranelift")
+    parser.add_argument("--backend", choices=("direct",), default="direct")
     args = parser.parse_args()
     if not __debug__:
         parser.error("assertions must be enabled")
