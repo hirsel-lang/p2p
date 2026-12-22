@@ -304,6 +304,30 @@ fn round_robin_and_control_priority() {
 }
 
 @test
+fn streams_opened_after_one_leaves_finish_in_order() {
+    let mut a = connection(true)
+    let mut b = connection(false)
+    let _ = pair(mut a, mut b)
+    let gone = pair(mut a, mut b)
+    result.unwrap(yamux.send(mut a, gone, b"x"))
+    transfer(mut a, mut b)
+    result.unwrap(yamux.reset(mut a, gone, 0))
+    transfer(mut a, mut b)
+    let first = pair(mut a, mut b)
+    let second = pair(mut a, mut b)
+    result.unwrap(yamux.send(mut a, first, b"x"))
+    result.unwrap(yamux.send(mut a, second, b"x"))
+    result.unwrap(yamux.close(mut a, first))
+    result.unwrap(yamux.close(mut a, second))
+    // Each stream's data frame, then its FIN.
+    for id in [first, first, second, second] {
+        let frame = option.unwrap(yamux.poll_output(mut a))
+        let sent: u32 = list.word_be(frame, 4)
+        assert(sent == id)
+    }
+}
+
+@test
 fn queued_bytes_still_count_toward_window_limit() {
     let mut a = connection(true)
     let id = result.unwrap(yamux.open_stream(mut a))

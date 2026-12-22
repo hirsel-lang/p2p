@@ -239,6 +239,9 @@ fn remove(mut c: Connection, i: u64) {
         list.swap(mut c.streams, i, last)
     }
     let _ = list.pop(mut c.streams)
+    // Otherwise the next stream to open lands behind the cursor and waits for all the others.
+    c.turn = std.order.min(c.turn, last)
+    c.credited = std.order.min(c.credited, last)
 }
 
 fn abandoned(c: Connection, i: u64) -> bool {
@@ -446,7 +449,12 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
             c.streams[i].dispatched = true
         }
         c.streams[i].local_fin = fin
-        c.turn = i + 1
+        // A FIN left for the next round would hold back the end of every stream in a large batch.
+        c.turn = if c.streams[i].closing && !fin {
+            i
+        } else {
+            i + 1
+        }
         return Some(take out)
     }
     None
