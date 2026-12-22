@@ -18,13 +18,61 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bf44d0a19ff846c0a2dfbd813923d78e57371560
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
     with:
       tests: |-
         . --grant Tasks
         tools/mixed --grant Tasks
       required: |-
         hirsel.ai/p2p@1/vectors/addresses
+        hirsel.ai/p2p@1/credit/credit_is_conserved_on_the_wire
+        hirsel.ai/p2p@1/driver/a_waiting_write_ends_with_its_connection
+        hirsel.ai/p2p@1/driver/fragmented_tcp
+        hirsel.ai/p2p@1/streams/backlog_and_rejection
+        hirsel.ai/p2p@1/streams/control_bound
+        hirsel.ai/p2p@1/streams/draining_refuses_new_syn_and_consumes_body
+        hirsel.ai/p2p@1/streams/every_split
+        hirsel.ai/p2p@1/streams/execution_uncertain
+        hirsel.ai/p2p@1/streams/fragmented_refusals
+        hirsel.ai/p2p@1/streams/funded_admission
+        hirsel.ai/p2p@1/streams/go_away_late_ack_cannot_restart_writes
+        hirsel.ai/p2p@1/streams/go_away_stops_queued_opens
+        hirsel.ai/p2p@1/streams/graceful_drain_and_ping
+        hirsel.ai/p2p@1/streams/header_vectors
+        hirsel.ai/p2p@1/streams/interleaved_partial_frames_and_half_closes
+        hirsel.ai/p2p@1/streams/protocol_errors
+        hirsel.ai/p2p@1/streams/queued_bytes_still_count_toward_window_limit
+        hirsel.ai/p2p@1/streams/reading_one_stream_does_not_take_the_others_turn
+        hirsel.ai/p2p@1/streams/reset_during_frame
+        hirsel.ai/p2p@1/streams/round_robin_and_control_priority
+        hirsel.ai/p2p@1/streams/skipped_ids_are_forgotten_oldest_first
+        hirsel.ai/p2p@1/streams/stalled_reader
+        hirsel.ai/p2p@1/vectors/empty_prologue
+        hirsel.ai/p2p@1/vectors/frame_limits_and_coalescing
+        hirsel.ai/p2p@1/vectors/handshake_payload
+        hirsel.ai/p2p@1/vectors/hashes_and_bases
+        hirsel.ai/p2p@1/vectors/identify_short_writes_and_unknown_fields
+        hirsel.ai/p2p@1/vectors/identify_vector
+        hirsel.ai/p2p@1/vectors/identity_signature
+        hirsel.ai/p2p@1/vectors/listing_is_bounded_independently_of_tokens
+        hirsel.ai/p2p@1/vectors/listing_then_fallback_and_split_varint
+        hirsel.ai/p2p@1/vectors/negotiation_and_handoff
+        hirsel.ai/p2p@1/vectors/negotiation_errors
+        hirsel.ai/p2p@1/vectors/noise_frame_and_payload_refusals
+        hirsel.ai/p2p@1/vectors/optional_listing_and_errors
+        hirsel.ai/p2p@1/vectors/peer_examples
+        hirsel.ai/p2p@1/vectors/ping_echo
+        hirsel.ai/p2p@1/vectors/public_keys
+        hirsel.ai/p2p@1/vectors/public_xx_wire_messages
+        hirsel.ai/p2p@1/vectors/selected_carry_to_ping
+        hirsel.ai/p2p@1/vectors/strict_keys
+        hirsel.ai/p2p@1/vectors/transcript
+        hirsel.ai/p2p@1/vectors/varints
+        hirsel.ai/p2p@1/yamux/last_stream_ids
+        local/mixed@1/laws/broken_runs_are_refused
+        local/mixed@1/laws/cpu_time_is_read_past_the_programs_name
+        local/mixed@1/laws/only_a_whole_capture_is_counted
+        local/mixed@1/laws/unread_streams_do_not_stop_a_read_one
       floors: '{". --grant Tasks":44,"tools/mixed --grant Tasks":1}'
       corpus: |-
         . --grant Tasks --exact hirsel.ai/p2p@1/vectors/addresses
