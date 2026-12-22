@@ -71,7 +71,7 @@ fn probe(mut c: Connection) -> Option[Bytes] {
     for i in 0u64 .. active(c) {
         c.streams[i].turned = 0
     }
-    Some(packet(2, SYN, 0, c.probes, []))
+    Some(packet(2, SYN, 0, c.probes))
 }
 
 /// Ends a round. A stream that read most of its window in one round trip was held back by it.
@@ -149,9 +149,9 @@ fn settle(mut c: Connection, i: u64) {
     let Some((window, spare)) = withhold(w, c.spare, std.order.min(over, w.consumed)) else {
         return
     }
-    if window.extra == 0 {
-        c.streams[i].over = deque.new()
-    }
     c.streams[i].window = window
+    if window.extra == 0 {
+        trim(mut c.streams[i])
+    }
     c.spare = spare
 }

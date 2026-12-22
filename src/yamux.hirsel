@@ -8,6 +8,21 @@ const SKIPS: u64 = 256
 /// Local streams that can wait to be opened on the wire.
 const LINE: u64 = 256
 
+/// The smallest block that bodies share while the reader is behind.
+const SHARED: u64 = 1024
+
+/// The most chunks a window's unread bytes can span beside whole ones of `QUANTUM`: one cut short
+/// by a full window for each update, and the first, the last and those that double from `SHARED`.
+const SHORT: u64 = WINDOW / QUANTUM + 8
+
+/// Rows for the chunks of one window. A table that starts with an eighth of them doubles to these.
+const ROWS: u64 = WINDOW / QUANTUM + SHORT
+
+/// Rows an empty table of streams or chunks keeps.
+const KEPT: u64 = 8
+
+const HEADER: u64 = 12
+
 const SYN: u16 = 1
 
 const ACK: u16 = 2
@@ -39,17 +54,15 @@ type Stream {
     id: u32,
     inbound: bool,
     pending: bool,
-    rx: Bytes,
+    /// Unread bytes in the order they came, after `head` read ones in the first chunk.
+    rx: Deque[Bytes],
     head: u64,
-    /// Unread bytes past a full `rx`, in blocks of `QUANTUM`. The first `gone` have moved there.
-    over: Deque[Bytes],
-    gone: u64,
     window: Window,
     /// Bytes read in this round, and the most of a loan to keep.
     turned: u64,
     keep: u64,
     remote_fin: bool,
-    tx: Bytes,
+    tx: Option[Bytes],
     available: u64,
     dispatched: bool,
     closing: bool,
@@ -103,12 +116,24 @@ fn storage(n: u64) -> u64 {
     option.unwrap(charge.seq(1, n))
 }
 
-fn fixed() -> u64 {
+fn fixed(count: u64) -> u64 {
     option.unwrap(charge.seq(bytes[Option[Header]], CONTROLS))
         + option.unwrap(charge.seq(bytes[Gap], SKIPS + 1))
         + option.unwrap(charge.seq(bytes[u32], LINE))
-        + storage(12)
-        + storage(12 + QUANTUM)
+        + storage(HEADER)
+        + storage(HEADER + QUANTUM)
+        + growing(count)
+}
+
+/// The largest table still held while its replacement is filled.
+fn growing(count: u64) -> u64 {
+    order.max(
+        storage(HEADER + QUANTUM),
+        order.max(
+            option.unwrap(charge.seq(bytes[Stream], order.min(count, 128))),
+            option.unwrap(charge.seq(bytes[Option[Header]], CONTROLS / 2)),
+        ),
+    )
 }
 
 pub fn reservation(count: u64) -> Result[u64, Error] {
@@ -116,9 +141,16 @@ pub fn reservation(count: u64) -> Result[u64, Error] {
         return Error(Limit)
     }
     Ok(
-        fixed()
+        fixed(count)
             + option.unwrap(charge.seq(bytes[Stream], count))
-            + count * (storage(WINDOW) + storage(QUANTUM)),
+            + count
+                * (
+                    WINDOW
+                        + WINDOW / QUANTUM * storage(0)
+                        + SHORT * storage(8)
+                        + option.unwrap(charge.seq(bytes[Option[Bytes]], ROWS))
+                        + storage(HEADER + QUANTUM)
+                ),
     )
 }
 
@@ -146,8 +178,8 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         client: client,
         slots: slots,
         pending_max: pending_max,
-        streams: list.with_capacity(slots),
-        line: list.with_capacity(LINE),
+        streams: [],
+        line: [],
         placed: 0,
         local_next: if client {
             1
@@ -158,7 +190,7 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         skipped: [],
         turn: 0,
         credited: 0,
-        control: deque.with_capacity(CONTROLS),
+        control: deque.new(),
         header: list.with_capacity(12),
         receiving: 0,
         left: 0,
@@ -251,21 +283,23 @@ fn claim(mut c: Connection, id: u32) -> bool {
 }
 
 fn add(mut c: Connection, id: u32, inbound: bool) {
+    let room = list.capacity(c.streams)
+    if active(c) == room {
+        list.reserve(mut c.streams, order.min(c.slots, order.max(4, 2 * room)))
+    }
     list.push(
         mut c.streams,
         Stream(
             id: id,
             inbound: inbound,
             pending: true,
-            rx: [],
+            rx: deque.new(),
             head: 0,
-            over: deque.new(),
-            gone: 0,
             window: whole(),
             turned: 0,
             keep: 0,
             remote_fin: false,
-            tx: [],
+            tx: None,
             available: WINDOW,
             dispatched: false,
             closing: false,
@@ -291,9 +325,12 @@ fn remove(mut c: Connection, i: u64) {
         list.swap(mut c.streams, i, last)
     }
     let _ = list.pop(mut c.streams)
+    if last == 0 && list.capacity(c.streams) > KEPT {
+        c.streams = []
+    }
     // Otherwise the next stream to open lands behind the cursor and waits for all the others.
-    c.turn = std.order.min(c.turn, last)
-    c.credited = std.order.min(c.credited, last)
+    c.turn = order.min(c.turn, last)
+    c.credited = order.min(c.credited, last)
     seat(mut c)
 }
 
@@ -403,22 +440,43 @@ pub fn accept_stream(mut c: Connection) -> Result[u32, Error] {
     Ok(next)
 }
 
+fn queued(s: Stream) -> u64 {
+    match s.tx {
+        Some(frame) => list.len(frame) - HEADER,
+        None => 0,
+    }
+}
+
+/// Adds `data` to the stream's next frame. Its length is filled in when it leaves.
+fn write(mut s: Stream, data: Bytes) {
+    if let Some(mut frame) = s.tx {
+        let need = list.len(frame) + list.len(data)
+        let room = list.capacity(frame)
+        if need > room {
+            list.reserve(mut frame, order.max(need, order.min(HEADER + QUANTUM, 2 * room)))
+        }
+        list.append(mut frame, data)
+        return
+    }
+    let mut frame: Bytes = list.with_capacity(HEADER + list.len(data))
+    head(mut frame, 0, 0, s.id, 0)
+    list.append(mut frame, data)
+    s.tx = Some(take frame)
+}
+
 pub fn send(mut c: Connection, id: u32, data: Bytes) -> Result[u64, Error] {
     let i = ready(c, id)?
     if c.streams[i].closing {
         return Error(Closed)
     }
-    let (available, n) = spend(c.streams[i].available, list.len(c.streams[i].tx), list.len(data))
+    let (available, n) = spend(c.streams[i].available, queued(c.streams[i]), list.len(data))
     if n == 0 {
         if list.is_empty(data) {
             return Ok(0)
         }
         return Error(Blocked)
     }
-    if list.capacity(c.streams[i].tx) == 0 {
-        c.streams[i].tx = list.with_capacity(QUANTUM)
-    }
-    list.append(mut c.streams[i].tx, list.slice(data, 0, n))
+    write(mut c.streams[i], list.slice(data, 0, n))
     c.streams[i].available = available
     Ok(n)
 }
@@ -490,21 +548,24 @@ pub fn take_pong(mut c: Connection) -> Option[u32] {
     replace(mut c.pong, None)
 }
 
-fn packet(kind: u8, flags: u16, id: u32, value: u32, data: Bytes) -> Bytes {
-    let mut out: Bytes = list.with_capacity(12 + list.len(data))
+fn head(mut out: Bytes, kind: u8, flags: u16, id: u32, value: u32) {
     list.push(mut out, 0)
     list.push(mut out, kind)
     list.put_word_be(mut out, flags)
     list.put_word_be(mut out, id)
     list.put_word_be(mut out, value)
-    list.append(mut out, data)
+}
+
+fn packet(kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
+    let mut out: Bytes = list.with_capacity(HEADER)
+    head(mut out, kind, flags, id, value)
     take out
 }
 
 pub fn poll_output(mut c: Connection) -> Option[Bytes] {
     if c.failure {
         c.failure = false
-        return Some(packet(3, 0, 0, 1, []))
+        return Some(packet(3, 0, 0, 1))
     }
     if c.dead {
         return None
@@ -518,10 +579,10 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
     }
     if opening && last {
         c.placed -= 1
-        return Some(packet(1, SYN, list.remove(mut c.line, 0), 0, []))
+        return Some(packet(1, SYN, list.remove(mut c.line, 0), 0))
     }
     if let Some(h) = deque.pop_front(mut c.control) {
-        return Some(packet(h.kind, h.flags, h.id, h.value, []))
+        return Some(packet(h.kind, h.flags, h.id, h.value))
     }
     if let Some(take out) = probe(mut c) {
         return Some(take out)
@@ -536,12 +597,12 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
         if let Some((window, delta)) = grant(c.streams[i].window) {
             c.streams[i].window = window
             c.credited = i + 1
-            return Some(packet(1, 0, c.streams[i].id, int.narrow(delta), []))
+            return Some(packet(1, 0, c.streams[i].id, int.narrow(delta)))
         }
     }
     for k in 0u64 .. count {
         let i = (c.turn + k) % count
-        let n = list.len(c.streams[i].tx)
+        let n = queued(c.streams[i])
         // Go peers act on a FIN before they store its frame's body, so a waiting reader would miss
         // the body. The FIN goes in a frame of its own.
         let fin = c.streams[i].closing && n == 0
@@ -551,20 +612,15 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
             || (n == 0 && !fin) {
             continue
         }
-        let out = packet(
-            0,
-            if fin {
-                FIN
-            } else {
-                0
+        let out = match replace(mut c.streams[i].tx, None) {
+            Some(take frame) => {
+                let mut full = take frame
+                let size: u32 = int.narrow(n)
+                list.set_word_be(mut full, 8, size)
+                c.streams[i].dispatched = true
+                take full
             },
-            c.streams[i].id,
-            int.narrow(n),
-            c.streams[i].tx,
-        )
-        list.clear(mut c.streams[i].tx)
-        if n > 0 {
-            c.streams[i].dispatched = true
+            None => packet(0, FIN, c.streams[i].id, 0),
         }
         c.streams[i].local_fin = fin
         // A FIN left for the next round would hold back the end of every stream in a large batch.

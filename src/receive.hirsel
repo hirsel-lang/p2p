@@ -1,63 +1,107 @@
-/// Copies `data` to the ring behind `held` unread bytes.
-fn put(mut s: Stream, held: u64, data: Bytes) {
-    let tail = (s.head + held) % WINDOW
-    let n = list.len(data)
-    let first = std.order.min(n, WINDOW - tail)
-    list.copy_from_slice(mut s.rx, tail, list.slice(data, 0, first))
-    if first < n {
-        list.copy_from_slice(mut s.rx, 0, list.slice(data, first, n))
+/// Frees the storage at both ends that holds no unread bytes.
+fn trim(mut s: Stream) {
+    if s.head > 0 {
+        let front = option.unwrap(deque.pop_front(mut s.rx))
+        deque.push_front(mut s.rx, clone(list.slice(front, s.head, list.len(front))))
+        s.head = 0
+    }
+    if let Some(take last) = deque.pop_back(mut s.rx) {
+        if list.len(last) < list.capacity(last) {
+            deque.push_back(mut s.rx, clone(last))
+        } else {
+            deque.push_back(mut s.rx, take last)
+        }
     }
 }
 
-/// Keeps bytes as they arrive. Only those past a full ring take blocks, so an announced length
-/// costs nothing.
-fn store(mut s: Stream, data: Bytes) {
-    if list.is_empty(s.rx) {
-        s.rx = list.with_capacity(WINDOW)
-        list.fill(mut s.rx, WINDOW, 0)
+/// Adds what fits to the last chunk.
+fn top_up(mut s: Stream, data: Bytes) -> u64 {
+    let room = match deque.back(s.rx) {
+        Some(last) => list.capacity(last) - list.len(last),
+        None => 0,
     }
+    let n = order.min(room, list.len(data))
+    if n > 0 {
+        let mut last = option.unwrap(deque.pop_back(mut s.rx))
+        list.append(mut last, list.slice(data, 0, n))
+        deque.push_back(mut s.rx, take last)
+    }
+    n
+}
+
+cold fn first(mut s: Stream) {
+    s.rx = deque.with_capacity(ROWS / 8)
+}
+
+fn push(mut s: Stream, take chunk: Bytes) {
+    if deque.capacity(s.rx) == 0 {
+        first(mut s)
+    }
+    deque.push_back(mut s.rx, take chunk)
+}
+
+/// Keeps body bytes as they arrive, so an announced length costs nothing. While the reader is
+/// behind, small bodies share a block as long as what is unread. All chunks together never have
+/// room for more than the window.
+fn store(mut s: Stream, data: Bytes) {
     let n = list.len(data)
-    let held = std.order.min(s.window.buffered, WINDOW)
-    let mut at = std.order.min(n, WINDOW - held)
-    put(mut s, held, list.slice(data, 0, at))
-    if at < n && deque.capacity(s.over) == 0 {
-        s.over = deque.with_capacity(REACH / QUANTUM)
+    if deque.is_empty(s.rx) && n <= QUANTUM {
+        push(mut s, clone(data))
+        s.window = arrive(s.window, n)
+        return
+    }
+    let size = size(s.window)
+    let mut at = top_up(mut s, data)
+    if at < n && s.window.buffered + n + s.head > size {
+        trim(mut s)
     }
     while at < n {
-        let partly = match deque.back(s.over) {
-            Some(block) => list.len(block) < QUANTUM,
-            None => false,
-        }
-        let mut block: Bytes = if partly {
-            option.unwrap(deque.pop_back(mut s.over))
+        let held = s.window.buffered + at
+        let least = order.min(order.max(held, SHARED), QUANTUM)
+        let m = order.min(n - at, QUANTUM)
+        let body = list.slice(data, at, at + m)
+        if m >= least || deque.is_empty(s.rx) {
+            push(mut s, clone(body))
         } else {
-            list.with_capacity(QUANTUM)
+            let mut block: Bytes = list.with_capacity(order.min(least, size - held - s.head))
+            list.append(mut block, body)
+            push(mut s, take block)
         }
-        let k = std.order.min(n - at, QUANTUM - list.len(block))
-        list.append(mut block, list.slice(data, at, at + k))
-        deque.push_back(mut s.over, take block)
-        at += k
+        at += m
     }
     s.window = arrive(s.window, n)
 }
 
-/// Moves up to `n` bytes from the blocks to the ring behind `held` unread ones.
-fn refill(mut s: Stream, held: u64, n: u64) {
-    let mut moved = 0u64
-    while moved < n {
-        let Some(take block) = deque.pop_front(mut s.over) else {
-            return
+/// Moves `n` unread bytes out and frees the chunks they finish.
+fn unload(mut s: Stream, n: u64) -> Bytes {
+    if n == 0 {
+        return []
+    }
+    let mut out: Bytes = []
+    while list.len(out) < n {
+        let Some(take chunk) = deque.pop_front(mut s.rx) else {
+            break
         }
-        let gone = s.gone
-        let k = std.order.min(n - moved, list.len(block) - gone)
-        put(mut s, held + moved, list.slice(block, gone, gone + k))
-        moved += k
-        s.gone = 0
-        if gone + k < list.len(block) {
-            s.gone = gone + k
-            deque.push_front(mut s.over, take block)
+        let from = s.head
+        let end = order.min(list.len(chunk), from + n - list.len(out))
+        s.head = 0
+        if from == 0 && end == n && list.capacity(chunk) == n {
+            out = take chunk
+            break
+        }
+        if list.is_empty(out) {
+            out = list.with_capacity(n)
+        }
+        list.append(mut out, list.slice(chunk, from, end))
+        if end < list.len(chunk) {
+            s.head = end
+            deque.push_front(mut s.rx, take chunk)
         }
     }
+    if deque.is_empty(s.rx) && deque.capacity(s.rx) > KEPT {
+        s.rx = deque.new()
+    }
+    take out
 }
 
 pub fn recv(mut c: Connection, id: u32, max_bytes: u64) -> Result[Bytes, Error] {
@@ -69,19 +113,8 @@ pub fn recv(mut c: Connection, id: u32, max_bytes: u64) -> Result[Bytes, Error] 
     if n == 0 && !c.streams[i].remote_fin {
         return Error(Blocked)
     }
-    let mut out: Bytes = list.with_capacity(n)
-    let mut held = std.order.min(c.streams[i].window.buffered, WINDOW)
-    while list.len(out) < n {
-        let head = c.streams[i].head
-        let k = std.order.min(n - list.len(out), held)
-        let first = std.order.min(k, WINDOW - head)
-        list.append(mut out, list.slice(c.streams[i].rx, head, head + first))
-        list.append(mut out, list.slice(c.streams[i].rx, 0, k - first))
-        c.streams[i].head = (head + k) % WINDOW
-        refill(mut c.streams[i], held - k, k)
-        held = std.order.min(c.streams[i].window.buffered - list.len(out), WINDOW)
-    }
     c.streams[i].window = window
+    let out = unload(mut c.streams[i], n)
     noted(mut c, i, n)
     Ok(take out)
 }
@@ -161,9 +194,9 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
         } else {
             c.streams[i].reset = Some(h.value)
             c.streams[i].pending = false
-            c.streams[i].rx = []
-            c.streams[i].over = deque.new()
-            c.streams[i].tx = []
+            c.streams[i].rx = deque.new()
+            c.streams[i].head = 0
+            c.streams[i].tx = None
             c.streams[i].window = discard(c.streams[i].window)
             seat(mut c)
         }
@@ -183,7 +216,7 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
     }
     if h.kind == 1 {
         // send reserves credit immediately, but only poll_output dispatches it.
-        let Some(available) = widen(c.streams[i].available, list.len(c.streams[i].tx), n) else {
+        let Some(available) = widen(c.streams[i].available, queued(c.streams[i]), n) else {
             return Error(Protocol)
         }
         c.streams[i].available = available
@@ -234,7 +267,7 @@ pub fn step(mut c: Connection, data: Bytes, mut at: u64) -> Result[(), Error] {
         return Error(Limit)
     }
     if c.left == 0 {
-        let n = std.order.min(12 - list.len(c.header), list.len(data) - at)
+        let n = order.min(12 - list.len(c.header), list.len(data) - at)
         list.append(mut c.header, list.slice(data, at, at + n))
         at += n
         if list.len(c.header) < 12 {
@@ -249,7 +282,7 @@ pub fn step(mut c: Connection, data: Bytes, mut at: u64) -> Result[(), Error] {
         }
     }
     if c.left > 0 && at < list.len(data) {
-        let n = std.order.min(c.left, list.len(data) - at)
+        let n = order.min(c.left, list.len(data) - at)
         if let Ok(i) = find(c, c.receiving) {
             store(mut c.streams[i], list.slice(data, at, at + n))
             if c.left == n && c.fin {

@@ -794,7 +794,7 @@ theorem conserved {s : Stream} (hs : s ∈ c.streams) :
   omega
 
 /-- The code's additions cannot overflow, an update fits its 32-bit field, and arriving bytes
-fit the ring and the loan beside unread ones. -/
+fit the window and the loan beside unread ones. -/
 theorem arithmetic_never_faults {s : Stream} (hs : s ∈ c.streams) :
     (∀ k : UInt64, s.id = c.receiving → k.toNat ≤ c.left.toNat →
       ∃ v, arrive s.window k = .ok v ∧ v.buffered.toNat ≤ W + s.window.extra.toNat) ∧
@@ -960,7 +960,7 @@ theorem read_credit_returns {s : Stream} (hs : s ∈ c.streams) (live : s.live =
   · obtain ⟨v, ok, sum, same, _⟩ := (grant_law s.window (by omega)).2 (by omega)
     exact .inr ⟨v, ok, by rw [same]; omega, .update hs live open_ ok⟩
 
-/-- A peer that has run out of credit is owed an update as soon as a frame of the ring is free. -/
+/-- A peer that has run out of credit is owed an update as soon as a frame of the window is free. -/
 theorem blocked_peer_is_owed {s : Stream} (hs : s ∈ c.streams) (live : s.live = true)
     (open_ : s.ended = false) (blocked : s.window.credit.toNat = 0)
     (arrived : arriving c s.id = 0) (some_read : s.window.buffered.toNat + Q ≤ W) :
@@ -977,7 +977,7 @@ end reached
 
 example {slots : Nat} (funded : slots * (W + Q) + P ≤ 16 * 1024 * 1024) : slots ≤ 48 := by omega
 
-/-- What `backing` charges beside the bytes covers their blocks: unread bytes past the ring fill
+/-- What `backing` charges beside the bytes covers their blocks: unread bytes past `W` fill
 `whole` blocks and parts of a first and a last one, and the table of blocks takes at most one. -/
 theorem blocks_fit {w : Window} {first whole last table : Nat} (lent : w.extra.toNat ≠ 0)
     (unread : first + whole * Q + last ≤ w.extra.toNat) (small : table ≤ Q) :
