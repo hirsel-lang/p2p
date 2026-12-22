@@ -8,6 +8,7 @@ pub type Run {
     simulated: bool,
     client: carrier.Report,
     server: carrier.Report,
+    packets: Option[capture.Packets],
 }
 
 fn us(ns: u64) -> u64 {
@@ -344,14 +345,25 @@ pub fn render(r: Run) -> String {
     std.json.builder_field_object(mut b, "credit")
     std.json.builder_field_u64(mut b, "updates", r.client.facts.updates + r.server.facts.updates)
     std.json.builder_field_u64(mut b, "bytes", r.client.facts.credit + r.server.facts.credit)
-    std.json.builder_field_null(mut b, "packets")
-    std.json.builder_field_null(mut b, "small_packets")
+    let (packets, small): (Option[u64], Option[u64]) = match r.packets {
+        Some(p) => (Some(p.credit), Some(p.small)),
+        None => (None, None),
+    }
+    std.json.builder_field_opt_u64(mut b, "packets", packets)
+    std.json.builder_field_opt_u64(mut b, "small_packets", small)
     std.json.end_object(mut b)
     std.json.builder_field_object(mut b, "buffers")
     buffers(mut b, "client", r.client, r.load.slots)
     buffers(mut b, "server", r.server, r.load.slots)
     std.json.end_object(mut b)
-    std.json.builder_field_null(mut b, "cpu_us")
+    if r.client.cpu_us == None && r.server.cpu_us == None {
+        std.json.builder_field_null(mut b, "cpu_us")
+    } else {
+        std.json.builder_field_object(mut b, "cpu_us")
+        std.json.builder_field_opt_u64(mut b, "client", r.client.cpu_us)
+        std.json.builder_field_opt_u64(mut b, "server", r.server.cpu_us)
+        std.json.end_object(mut b)
+    }
     std.json.builder_field_u64(mut b, "lost_events", 0)
     std.json.end_object(mut b)
     std.json.finish_builder(take b)

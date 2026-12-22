@@ -80,6 +80,15 @@ hirsel build . --release --frozen -o mixed
 ./mixed --scenario scenario.json --case budget --trace trace.json
 ```
 
+That runs both peers in one process, which leaves `cpu_us` empty. To measure the CPU time of each peer, start the server first and the client second, on one machine:
+
+```sh
+./mixed --scenario scenario.json --case budget --serve 127.0.0.2:47810 &
+./mixed --scenario scenario.json --case budget --trace trace.json --server 127.0.0.2:47810
+```
+
+With `--capture FILE` the client also counts the packets that carried window updates. `tcpdump -U -s 96 -w - tcp port 47810 > FILE` must be running before the client starts, on an interface without segmentation offloads. The client refuses a capture that misses any byte of the run. Capturing costs CPU time, so measure that in a run of its own.
+
 Paths are relative to the working directory. Cases on a virtual clock use a simulated ordered carrier, so they cover neither TCP nor packet loss. Yamux promises each admitted stream 256 KiB, and the trace reports that promise when it is larger than the case's budget.
 
 MetalBear's [Rammux post](https://metalbear.com/blog/rammux/) and [transit rules](https://github.com/Razz4780/rammux/blob/13e538f3bd69aa2db87fa3dbd6d3789f03c81a04/TRANSIT_CONTROL.md) prompted this test. It uses none of their code, and their results belong to their own configuration.

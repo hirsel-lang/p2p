@@ -7,6 +7,16 @@
 // --revision TEXT         the commit of the measured code
 // --samples FILE          each peer's TCP state every 10 ms
 // --notsent BYTES         TCP_NOTSENT_LOWAT on both sockets
+//
+// Each peer in a process of its own, which measures its CPU time. The client writes the
+// trace. Both take the options above:
+//
+//   mixed --scenario scenario.json --case budget --serve 127.0.0.2:47810
+//   mixed --scenario scenario.json --case budget --trace trace.json --server 127.0.0.2:47810
+//
+// --capture FILE          counts the packets with window updates in FILE, which
+//                         `tcpdump -U -s 96 -w FILE tcp` is writing on a path without
+//                         segmentation offloads
 type Options {
     scenario: String,
     case: String,
@@ -16,6 +26,9 @@ type Options {
     revision: String,
     samples: Option[String],
     notsent: u32,
+    peer: Option[Addr],
+    serve: bool,
+    capture: Option[String],
 }
 
 const FAILED: u8 = 1
@@ -38,6 +51,9 @@ fn options(a: Args) -> Result[Options, String] {
         revision: "unknown",
         samples: None,
         notsent: 0,
+        peer: None,
+        serve: false,
+        capture: None,
     )
     let mut i = 0u64
     while i < args.len(a) {
@@ -68,13 +84,27 @@ fn options(a: Args) -> Result[Options, String] {
                 return Error("--notsent needs a number of bytes")
             }
             o.notsent = n
+        } else if name == "--serve" || name == "--server" {
+            let Ok(at) = std.net.parse_addr(value) else {
+                return Error("\(name) needs an IP address and a port")
+            }
+            o.peer = Some(at)
+            o.serve = name == "--serve"
+        } else if name == "--capture" {
+            o.capture = Some(clone(value))
         } else {
             return Error("unknown option \(name)")
         }
         i += 2
     }
-    if string.is_empty(o.scenario) || string.is_empty(o.case) || string.is_empty(o.trace) {
-        return Error("--scenario, --case and --trace are required")
+    if string.is_empty(o.scenario) || string.is_empty(o.case) {
+        return Error("--scenario and --case are required")
+    }
+    if o.serve != string.is_empty(o.trace) {
+        return Error("the client needs --trace and the server takes none")
+    }
+    if o.capture != None && (o.serve || o.peer == None) {
+        return Error("--capture belongs to a client with --server")
     }
     Ok(take o)
 }
@@ -123,6 +153,7 @@ type Ends {
     client: carrier.Report,
     server: carrier.Report,
     medium: String,
+    packets: Option[capture.Packets],
 }
 
 fn real(
@@ -142,11 +173,7 @@ fn real(
     let mut listener = take l
     let (take near, take far) = pair(n, mut listener, at, tcp)?
     let zero_ns = host.mono_ns(clock) + SECOND / 2
-    let sample_ns: Option[u64] = if o.samples == None {
-        None
-    } else {
-        Some(10000000)
-    }
+    let sample_ns = every(o)
     let theirs = carrier.Job(
         client: false,
         socket: take far,
@@ -154,6 +181,7 @@ fn real(
         zero_ns,
         load: clone(load),
         sample_ns,
+        proc: None,
     )
     let ours = carrier.Job(
         client: true,
@@ -162,6 +190,7 @@ fn real(
         zero_ns,
         load: clone(load),
         sample_ns,
+        proc: None,
     )
     let Ok(
         take server,
@@ -177,19 +206,187 @@ fn real(
         (
             Ok(take a),
             Ok(take b),
-        ) => Ok(Ends(client: take a, server: take b, medium: clone(o.medium))),
+        ) => Ok(Ends(client: take a, server: take b, medium: clone(o.medium), packets: None)),
         (Error(take a), Error(take b)) => Error("client: \(a); server: \(b)"),
         (Error(take a), _) => Error("client: \(a)"),
         (_, Error(take b)) => Error("server: \(b)"),
     }
 }
 
+fn every(o: Options) -> Option[u64] {
+    if o.samples == None {
+        None
+    } else {
+        Some(10000000)
+    }
+}
+
+fn alone(
+    o: Options,
+    clock: Clock,
+    tasks: Tasks,
+    proc: Dir,
+    load: scenario.Load,
+    take s: Socket,
+    zero_ns: u64,
+) -> Result[carrier.Report, String] waits {
+    let job = carrier.Job(
+        client: !o.serve,
+        socket: take s,
+        clock,
+        zero_ns,
+        load: clone(load),
+        sample_ns: every(o),
+        proc: Some(proc),
+    )
+    let Ok(take t) = task.spawn_unit(tasks, bytes PEER_BYTES, take job, carrier.socket) else {
+        return Error("no room for the peer")
+    }
+    joined(take t)
+}
+
+/// The server's process. A first connection carries the client's zero time, which both read
+/// from the machine's one monotonic clock, and then the server's report.
+fn served(
+    o: Options,
+    at: Addr,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    proc: Dir,
+    load: scenario.Load,
+) -> Result[(), String] waits {
+    let mut tcp = net.tcp_defaults()
+    tcp.notsent_lowat = o.notsent
+    let (take l, _) = host.listen_with(n, at, 8, tcp) ?=> |_| "cannot listen"
+    let mut listener = take l
+    let (take control, _) = host.accept(mut listener, Never) ?=> |_| "cannot accept"
+    let (take data, _) = host.accept(mut listener, Never) ?=> |_| "cannot accept"
+    let (take from, take to) = net.split(take control)
+    let mut r = take from
+    let mut w = take to
+    let mut said: Bytes = []
+    while list.len(said) < 8 {
+        list.reserve(mut said, 8)
+        let got = host.recv_bounded(mut r, mut said, 8, Never) ?=> |_| "lost the client"
+        if got == 0 {
+            return Error("the client left before the start")
+        }
+    }
+    let zero_ns: u64 = list.word_le(said, 0)
+    let report = if host.mono_ns(clock) < zero_ns {
+        alone(o, clock, tasks, proc, load, take data, zero_ns)
+    } else {
+        Error("the start came too late")
+    }
+    let mut out: Bytes = []
+    std.codec.encode(std.codec.of(), mut out, report) ?=> |_| "cannot encode the report"
+    std.net.send_all(mut w, out, b"", Never) ?=> |_| "cannot send the report"
+    match take report {
+        Ok(_) => Ok(()),
+        Error(take e) => Error("server: \(e)"),
+    }
+}
+
+/// The client's process, with the server in another.
+fn apart(
+    o: Options,
+    at: Addr,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    d: Dir,
+    proc: Dir,
+    load: scenario.Load,
+) -> Result[Ends, String] waits {
+    let mut tcp = net.tcp_defaults()
+    tcp.notsent_lowat = o.notsent
+    let control = host.connect_with(n, at, tcp, Never) ?=> |_| "cannot connect"
+    let data = host.connect_with(n, at, tcp, Never) ?=> |_| "cannot connect"
+    let Ok(local) = net.local_addr(data) else {
+        return Error("the connection has no address")
+    }
+    let (take from, take to) = net.split(take control)
+    let mut r = take from
+    let mut w = take to
+    let zero_ns = host.mono_ns(clock) + SECOND / 2
+    let mut said: Bytes = []
+    std.codec.put_u64(mut said, zero_ns)
+    std.net.send_all(mut w, said, b"", Never) ?=> |_| "lost the server"
+    let client = alone(o, clock, tasks, proc, load, take data, zero_ns) ?=> |e| "client: \(e)"
+    let mut raw: Bytes = []
+    loop {
+        list.reserve(mut raw, 65536)
+        let got = host.recv_bounded(mut r, mut raw, 65536, Never) ?=> |_| "lost the server"
+        if got == 0 {
+            break
+        }
+    }
+    let reports: std.codec.Codec[Result[carrier.Report, String]] = std.codec.of()
+    let theirs = std.codec.decode(reports, raw) ?=> |_| "the server sent no report"
+    let server = take theirs ?=> |e| "server: \(e)"
+    let mut packets: Option[capture.Packets] = None
+    if let Some(name) = o.capture {
+        let ways: List[
+            capture.Way,
+        ] = [
+            capture.Way(
+                port: int.widen(local.port),
+                update_ends: clone(client.facts.update_ends),
+                written: client.facts.written,
+            ),
+            capture.Way(
+                port: int.widen(at.port),
+                update_ends: clone(server.facts.update_ends),
+                written: server.facts.written,
+            ),
+        ]
+        packets = Some(counted(d, name, clock, take ways)?)
+    }
+    Ok(Ends(
+        client: take client,
+        server: take server,
+        medium: clone(o.medium),
+        packets: take packets,
+    ))
+}
+
+/// Reads a capture that is still being written, until it holds the whole run.
+fn counted(
+    d: Dir,
+    name: String,
+    clock: Clock,
+    take ways: List[capture.Way],
+) -> Result[capture.Packets, String] waits {
+    let mut f = host.open(d, name, Read) ?=> |_| "cannot open \(name)"
+    let mut reader = capture.reader(take ways)
+    let stop = host.mono_ns(clock) + 5 * SECOND
+    let mut chunk: Bytes = []
+    loop {
+        list.clear(mut chunk)
+        list.reserve(mut chunk, 1048576)
+        let n = host.read(mut f, mut chunk) ?=> |_| "cannot read \(name)"
+        if n > 0 {
+            capture.feed(mut reader, chunk)?
+            continue
+        }
+        match capture.finish(reader) {
+            Ok(p) => return Ok(p),
+            Error(take why) => if host.mono_ns(clock) > stop {
+                return Error(take why)
+            },
+        }
+        host.sleep_until(clock, host.mono_ns(clock) + SECOND / 10)
+    }
+}
+
 fn virtual(c: scenario.Case, load: scenario.Load) -> Result[Ends, String] {
     let (take a, take b) = carrier.simulate(load, c.link, 1)?
     Ok(Ends(
-        client: carrier.Report(facts: take a, samples: []),
-        server: carrier.Report(facts: take b, samples: []),
+        client: carrier.Report(facts: take a, samples: [], cpu_us: None),
+        server: carrier.Report(facts: take b, samples: [], cpu_us: None),
         medium: "simulated",
+        packets: None,
     ))
 }
 
@@ -213,7 +410,7 @@ fn refusal(take r: scenario.Refusal) -> Stop {
     }
 }
 
-fn run(a: Args, n: Net, clock: Clock, tasks: Tasks, d: Dir) -> Result[(), Stop] waits {
+fn run(a: Args, n: Net, clock: Clock, tasks: Tasks, d: Dir, proc: Dir) -> Result[(), Stop] waits {
     let o = options(a) ?=> Usage
     let raw = read_file(d, o.scenario) ?=> Usage
     let Ok(text) = string.from_utf8(clone(raw)) else {
@@ -225,12 +422,19 @@ fn run(a: Args, n: Net, clock: Clock, tasks: Tasks, d: Dir) -> Result[(), Stop] 
             continue
         }
         let (take load, take names) = scenario.load(file, c) ?=> refusal
+        if o.serve && c.clock != "virtual" {
+            served(o, option.unwrap(o.peer), n, clock, tasks, proc, load) ?=> Broken
+            return Ok(())
+        }
         let Ends(
             client: take client,
             server: take server,
             medium: take medium,
+            packets: take packets,
         ) = if c.clock == "virtual" {
             virtual(c, load) ?=> Broken
+        } else if let Some(at) = o.peer {
+            apart(o, at, n, clock, tasks, d, proc, load) ?=> Broken
         } else {
             real(o, n, clock, tasks, c, load) ?=> Broken
         }
@@ -244,6 +448,7 @@ fn run(a: Args, n: Net, clock: Clock, tasks: Tasks, d: Dir) -> Result[(), Stop] 
             simulated: c.clock == "virtual",
             client: take client,
             server: take server,
+            packets: take packets,
         )
         write_file(d, o.trace, trace.render(r)) ?=> Broken
         if let Some(name) = o.samples {
@@ -265,8 +470,9 @@ pub fn main(
     tasks: Tasks,
     err: Stderr,
     d: Dir,
+    proc: Dir,
 ) -> Result[(), Exit] waits {
-    let (status, text) = match run(a, n, clock, tasks, d) {
+    let (status, text) = match run(a, n, clock, tasks, d, proc) {
         Ok(()) => return Ok(()),
         Error(Usage(take why)) => (USAGE, take why),
         Error(Refused(take why)) => (NOT_APPLICABLE, take why),

@@ -1,5 +1,5 @@
 /// What a peer over a socket reports besides its application's facts.
-pub type Sample: cross {
+pub type Sample: cross + codec {
     at_ns: u64,
     rtt_us: u64,
     cwnd: u64,
@@ -10,9 +10,11 @@ pub type Sample: cross {
     written: u64,
 }
 
-pub type Report: cross {
+/// `cpu_us` is the process's from the agreed start, if this peer has one to itself.
+pub type Report: cross + codec {
     facts: peer.Facts,
     samples: List[Sample],
+    cpu_us: Option[u64],
 }
 
 pub type Job: cross {
@@ -22,6 +24,7 @@ pub type Job: cross {
     zero_ns: u64,
     load: scenario.Load,
     sample_ns: Option[u64],
+    proc: Option[Dir],
 }
 
 const KEY: u64 = 1
@@ -64,9 +67,53 @@ fn why(e: p2p.yamux.Error) -> String {
     )
 }
 
+/// The process's user and system time so far. Linux counts it in ticks of 10 ms.
+fn cpu(proc: Option[Dir]) -> Result[Option[u64], String] waits {
+    let Some(d) = proc else {
+        return Ok(None)
+    }
+    let mut text = string.new()
+    std.file.read_string(d, mut text, "self/stat") ?=> |_| "cannot read /proc/self/stat"
+    let Some(ticks) = ticks(text) else {
+        return Error("/proc/self/stat has another form")
+    }
+    Ok(Some(ticks * 10000))
+}
+
+/// Fields 14 and 15. The second field is the program's name, which can hold spaces.
+pub fn ticks(stat: String) -> Option[u64] {
+    let (_, rest) = std.string.rsplit_once(stat, ") ")?
+    let mut at = 0u64
+    let mut field = 3u64
+    let mut sum = 0u64
+    while let Some((text, next)) = std.string.next_split(rest, at, " ") {
+        if field == 14 || field == 15 {
+            let parsed: Result[u64, ParseError] = int.parse(text)
+            let Ok(n) = parsed else {
+                return None
+            }
+            sum += n
+        }
+        if field == 15 {
+            return Some(sum)
+        }
+        field += 1
+        at = next
+    }
+    None
+}
+
 /// Runs one peer over a socket until both have nothing left to do.
 pub fn socket(take job: Job) -> Result[Report, String] waits {
-    let Job(client, socket: take s, clock, zero_ns, load: take load, sample_ns) = take job
+    let Job(
+        client,
+        socket: take s,
+        clock,
+        zero_ns,
+        load: take load,
+        sample_ns,
+        proc: take proc,
+    ) = take job
     let local = if client {
         net.local_addr(s)
     } else {
@@ -94,6 +141,7 @@ pub fn socket(take job: Job) -> Result[Report, String] waits {
     let mut full = false
     let mut left = false
     host.sleep_until(clock, zero_ns)
+    let idle_us = cpu(proc)?
     loop {
         let now = host.mono_ns(clock) - zero_ns
         if now > limit {
@@ -185,7 +233,11 @@ pub fn socket(take job: Job) -> Result[Report, String] waits {
         }
     }
     let now = host.mono_ns(clock) - zero_ns
-    Ok(Report(facts: peer.facts(take p, now), samples: take samples))
+    let cpu_us: Option[u64] = match (idle_us, cpu(proc)?) {
+        (Some(before), Some(after)) => Some(after - before),
+        _ => None,
+    }
+    Ok(Report(facts: peer.facts(take p, now), samples: take samples, cpu_us))
 }
 
 /// One direction of a simulated link: a rate, a delay and a bounded queue in front.

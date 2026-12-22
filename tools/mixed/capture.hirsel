@@ -1,0 +1,170 @@
+/// The packets that carried window updates. A small one has at most 100 bytes above TCP.
+pub type Packets {
+    credit: u64,
+    small: u64,
+}
+
+/// What one end wrote on the connection from port `port`.
+pub type Way {
+    port: u64,
+    update_ends: List[u64],
+    written: u64,
+}
+
+const UPDATE: u64 = 12
+
+const SMALL: u64 = 100
+
+const RECORD: u64 = 16
+
+const ETHERNET: u64 = 14
+
+/// The bytes captured so far as sorted ranges that do not touch.
+type Seen {
+    first: Option[u32],
+    ranges: List[(u64, u64)],
+}
+
+fn byte(b: Bytes, at: u64) -> u64 {
+    int.widen(b[at])
+}
+
+fn short(b: Bytes, at: u64) -> u64 {
+    int.widen((list.word_be(b, at) : u16))
+}
+
+/// Whether bytes `from` to `to` of the stream hold any byte of an update.
+fn carries(ends: List[u64], from: u64, to: u64) -> bool {
+    let mut low = 0u64
+    let mut high = list.len(ends)
+    while low < high {
+        let mid = (low + high) / 2
+        if ends[mid] > from {
+            high = mid
+        } else {
+            low = mid + 1
+        }
+    }
+    low < list.len(ends) && ends[low] < to + UPDATE
+}
+
+fn cover(mut ranges: List[(u64, u64)], from: u64, to: u64) {
+    let mut low = from
+    let mut high = to
+    let mut at = list.len(ranges)
+    while at > 0 && ranges[at - 1].1 >= low {
+        at -= 1
+        let (a, b) = ranges[at]
+        if a <= high {
+            low = std.order.min(low, a)
+            high = std.order.max(high, b)
+            let _ = list.remove(mut ranges, at)
+        }
+    }
+    list.insert(mut ranges, at, (low, high))
+}
+
+pub type Reader {
+    /// The two ways of one connection.
+    ways: List[Way],
+    seen: List[Seen],
+    begun: bool,
+    rest: Bytes,
+    found: Packets,
+}
+
+pub fn reader(take ways: List[Way]) -> Reader {
+    Reader(
+        ways: take ways,
+        seen: [Seen(first: None, ranges: []), Seen(first: None, ranges: [])],
+        begun: false,
+        rest: [],
+        found: Packets(credit: 0, small: 0),
+    )
+}
+
+fn packet(mut r: Reader, b: Bytes) -> Result[(), String] {
+    let ip = ETHERNET
+    if list.len(b) < ip + 20 || short(b, 12) != 0x0800 || byte(b, ip + 9) != 6 {
+        return Ok(())
+    }
+    let tcp = ip + byte(b, ip) % 16 * 4
+    if list.len(b) < tcp + 20 {
+        return Error("the capture cuts TCP headers short")
+    }
+    let from = short(b, tcp)
+    let to = short(b, tcp + 2)
+    let mut way = 0u64
+    if from == r.ways[1].port && to == r.ways[0].port {
+        way = 1
+    } else if from != r.ways[0].port || to != r.ways[1].port {
+        return Ok(())
+    }
+    let seq: u32 = list.word_be(b, tcp + 4)
+    if byte(b, tcp + 13) & 2 != 0 {
+        r.seen[way].first = Some(int.wrapping_add(seq, 1))
+        return Ok(())
+    }
+    let head = tcp - ip + byte(b, tcp + 12) / 16 * 4
+    let n = short(b, ip + 2) - head
+    if n == 0 {
+        return Ok(())
+    }
+    let Some(first) = r.seen[way].first else {
+        return Error("the capture began after the connection")
+    }
+    let start: u64 = int.widen(int.wrapping_sub(seq, first))
+    cover(mut r.seen[way].ranges, start, start + n)
+    if carries(r.ways[way].update_ends, start, start + n) {
+        r.found.credit += 1
+        if n <= SMALL {
+            r.found.small += 1
+        }
+    }
+    Ok(())
+}
+
+/// Takes the next bytes of a little-endian pcap file of Ethernet frames.
+pub fn feed(mut r: Reader, data: Bytes) -> Result[(), String] {
+    let mut rest = replace(mut r.rest, [])
+    list.append(mut rest, data)
+    let mut at = 0u64
+    if !r.begun {
+        if list.len(rest) < 24 {
+            r.rest = take rest
+            return Ok(())
+        }
+        let magic: u32 = list.word_le(rest, 0)
+        let link: u32 = list.word_le(rest, 20)
+        if (magic != 0xa1b2c3d4 && magic != 0xa1b23c4d) || link != 1 {
+            return Error("the capture is not a pcap file of Ethernet frames")
+        }
+        r.begun = true
+        at = 24
+    }
+    while list.len(rest) - at >= RECORD {
+        let kept: u64 = int.widen((list.word_le(rest, at + 8) : u32))
+        if list.len(rest) - at - RECORD < kept {
+            break
+        }
+        packet(mut r, list.slice(rest, at + RECORD, at + RECORD + kept))?
+        at += RECORD + kept
+    }
+    list.append(mut r.rest, list.slice(rest, at, list.len(rest)))
+    Ok(())
+}
+
+/// The counts, if the capture holds every byte that either end wrote.
+pub fn finish(r: Reader) -> Result[Packets, String] {
+    for i in 0u64 .. 2 {
+        if r.ways[i].written >= 0x100000000 {
+            return Error("the run is too long to count its packets")
+        }
+        let size = r.ways[i].written
+        let ranges = r.seen[i].ranges
+        if size > 0 && (list.len(ranges) != 1 || ranges[0] != (0, size)) {
+            return Error("the capture is not of the whole run")
+        }
+    }
+    Ok(r.found)
+}

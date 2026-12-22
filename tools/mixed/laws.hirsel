@@ -43,8 +43,9 @@ fn ran(second_ms: u64, wait: bool) -> trace.Run {
         load: take load,
         medium: "simulated",
         simulated: true,
-        client: carrier.Report(facts: take a, samples: []),
-        server: carrier.Report(facts: take b, samples: []),
+        client: carrier.Report(facts: take a, samples: [], cpu_us: None),
+        server: carrier.Report(facts: take b, samples: [], cpu_us: None),
+        packets: None,
     )
 }
 
@@ -123,4 +124,60 @@ fn unread_streams_do_not_stop_a_read_one() {
         let want = 4 * p2p.yamux.WINDOW
         assert(past_unread(count, want) >= want)
     }
+}
+
+/// A captured TCP segment from port 7 to port 8 with `n` bytes of payload cut off.
+fn segment(mut file: Bytes, seq: u32, flags: u8, n: u16) {
+    let words: List[u32] = [0, 0, 54, 54 + int.widen(n)]
+    for word in words {
+        list.put_word_le(mut file, word)
+    }
+    list.append(mut file, b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x45\x00")
+    list.put_word_be(mut file, 40 + n)
+    list.append(mut file, b"\x00\x00\x00\x00\x40\x06\x00\x00\x7f\x00\x00\x01\x7f\x00\x00\x02")
+    list.append(mut file, b"\x00\x07\x00\x08")
+    list.put_word_be(mut file, seq)
+    list.append(mut file, b"\x00\x00\x00\x00\x50")
+    list.push(mut file, flags)
+    list.append(mut file, b"\x00\x00\x00\x00\x00\x00")
+}
+
+/// The stream holds an update in bytes 90 to 102 and wraps its sequence number in it. The
+/// first packet ends inside the update, the second is lost and sent again after the third.
+@test
+fn only_a_whole_capture_is_counted() {
+    let first = 0xffffffffu32 - 95
+    let mut file: Bytes = []
+    let words: List[u32] = [0xa1b2c3d4, 0x00040002, 0, 0, 96, 1]
+    for word in words {
+        list.put_word_le(mut file, word)
+    }
+    segment(mut file, first - 1, 2, 0)
+    segment(mut file, first, 16, 100)
+    segment(mut file, 104, 16, 300)
+    let ways: List[
+        capture.Way,
+    ] = [
+        capture.Way(port: 7, update_ends: [102], written: 500),
+        capture.Way(port: 8, update_ends: [], written: 0),
+    ]
+    let mut r = capture.reader(take ways)
+    for b in file {
+        assert(result.is_ok(capture.feed(mut r, [b])))
+    }
+    assert(result.is_err(capture.finish(r)))
+    let mut late: Bytes = []
+    segment(mut late, 4, 16, 100)
+    assert(result.is_ok(capture.feed(mut r, late)))
+    let Ok(found) = capture.finish(r) else {
+        fail("a whole capture was refused")
+    }
+    assert(found.credit == 2 && found.small == 2)
+}
+
+/// A program's name may look like the fields after it.
+@test
+fn cpu_time_is_read_past_the_programs_name() {
+    let stat = "7 (a) S 1 2) R 1 7 7 0 -1 4194304 100 0 0 0 31 12 5 6 20 0 1 0\n"
+    assert(carrier.ticks(stat) == Some(43))
 }

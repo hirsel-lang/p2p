@@ -30,14 +30,14 @@ pub type Peer {
     held_bins: List[u32],
 }
 
-pub type Acted: cross {
+pub type Acted: cross + codec {
     row: u64,
     at_ns: u64,
 }
 
-pub type SendState: cross + key = Waiting | Asked | Sending | Closed | Gone
+pub type SendState: cross + key + codec = Waiting | Asked | Sending | Closed | Gone
 
-pub type Send: cross {
+pub type Send: cross + codec {
     number: u64,
     conn: u64,
     state: SendState,
@@ -52,11 +52,11 @@ pub type Send: cross {
     socket_ns: u64,
 }
 
-type Cause: cross + key = Free | Window | Socket
+type Cause: cross + key + codec = Free | Window | Socket
 
-pub type End: cross + key = Unfinished | Finished | Left | Stopped | Reset
+pub type End: cross + key + codec = Unfinished | Finished | Left | Stopped | Reset
 
-pub type Receive: cross {
+pub type Receive: cross + codec {
     number: u64,
     conn: u64,
     id: u32,
@@ -73,9 +73,9 @@ pub type Receive: cross {
     bad: u64,
 }
 
-pub type Outcome: cross + key = Pending | Ok | Timeout | Refused | Missed | Reset | Mismatch
+pub type Outcome: cross + key + codec = Pending | Ok | Timeout | Refused | Missed | Reset | Mismatch
 
-pub type Call: cross {
+pub type Call: cross + codec {
     due: u64,
     sent: Option[u64],
     done: Option[u64],
@@ -98,12 +98,12 @@ type Serving {
     asked: bool,
 }
 
-pub type Served: cross {
+pub type Served: cross + codec {
     call: u64,
     conn: u64,
 }
 
-pub type Facts: cross {
+pub type Facts: cross + codec {
     conn: u64,
     acted: List[Acted],
     sends: List[Send],
@@ -116,6 +116,8 @@ pub type Facts: cross {
     held_bins: List[u32],
     updates: u64,
     credit: u64,
+    update_ends: List[u64],
+    written: u64,
     peak_held: u64,
     end_ns: u64,
 }
@@ -966,6 +968,7 @@ pub fn facts(take p: Peer, now: u64) -> Facts {
         peak_held,
         ..,
     ) = take p
+    let tap.Tap(updates, credit, ends: take update_ends, total: written, ..) = take went
     Facts(
         conn,
         acted: take acted,
@@ -977,8 +980,10 @@ pub fn facts(take p: Peer, now: u64) -> Facts {
         sent_bins: take sent_bins,
         consumed_bins: take consumed_bins,
         held_bins: take held_bins,
-        updates: went.updates,
-        credit: went.credit,
+        updates,
+        credit,
+        update_ends: take update_ends,
+        written,
         peak_held,
         end_ns: now,
     )
