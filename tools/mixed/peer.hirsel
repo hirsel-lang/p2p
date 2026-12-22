@@ -617,52 +617,66 @@ fn call(mut p: Peer, now: u64) -> Result[(), p2p.yamux.Error] {
         )
         p.call += 1
     }
-    let mut i = 0u64
-    while i < list.len(p.open_calls) {
-        let n = p.open_calls[i]
-        let id = p.calls[n].id
-        let mut outcome = Pending
-        if now >= p.calls[n].due + timeout {
-            outcome = if p.calls[n].sent == None {
-                Missed
-            } else {
-                Timeout
-            }
-        } else {
-            match call_one(mut p, now, n, calls) {
-                Ok(o) => {
-                    outcome = o
-                },
-                Error(Blocked) | Error(Limit) => (),
-                Error(Reset(_)) => {
-                    outcome = if p.calls[n].got == 0 {
-                        Refused
-                    } else {
-                        Reset
-                    }
-                },
-                Error(e) => return Error(e),
-            }
-        }
-        if outcome == Pending {
-            i += 1
-            continue
-        }
-        p.calls[n].outcome = outcome
-        if id != 0 || p.calls[n].id != 0 {
+    // A finished call can give its place to one this pass has already been to.
+    loop {
+        let mut waited = false
+        let mut freed = false
+        let mut i = 0u64
+        while i < list.len(p.open_calls) {
+            let n = p.open_calls[i]
             let id = p.calls[n].id
-            p.taken += tap.flow(p.came, id).data - p.calls[n].got
-            if outcome == Timeout || outcome == Missed || outcome == Mismatch {
-                p2p.yamux.reset(mut p.c, id, 0)?
-                tap.forget(mut p.came, id)
-                tap.forget(mut p.went, id)
+            let mut outcome = Pending
+            if now >= p.calls[n].due + timeout {
+                outcome = if p.calls[n].sent == None {
+                    Missed
+                } else {
+                    Timeout
+                }
             } else {
-                retire(mut p, id)?
+                match call_one(mut p, now, n, calls) {
+                    Ok(o) => {
+                        outcome = o
+                    },
+                    Error(Blocked) | Error(Limit) => {
+                        waited = waited || p.calls[n].at == 0
+                    },
+                    Error(Reset(_)) => {
+                        outcome = if p.calls[n].got == 0 {
+                            Refused
+                        } else {
+                            Reset
+                        }
+                    },
+                    Error(e) => return Error(e),
+                }
             }
+            if outcome == Pending {
+                i += 1
+                continue
+            }
+            p.calls[n].outcome = outcome
+            if id != 0 || p.calls[n].id != 0 {
+                let id = p.calls[n].id
+                p.taken += tap.flow(p.came, id).data - p.calls[n].got
+                if outcome == Timeout || outcome == Missed || outcome == Mismatch {
+                    match p2p.yamux.reset(mut p.c, id, 0) {
+                        Ok(()) => (),
+                        Error(Reset(_)) => p2p.yamux.release(mut p.c, id)?,
+                        Error(e) => return Error(e),
+                    }
+                    tap.forget(mut p.came, id)
+                    tap.forget(mut p.went, id)
+                } else {
+                    retire(mut p, id)?
+                }
+            }
+            forget(mut p.open_calls, i)
+            freed = true
         }
-        forget(mut p.open_calls, i)
+        if !waited || !freed {
+            return Ok(())
+        }
     }
-    Ok(())
 }
 
 fn call_one(

@@ -5,6 +5,9 @@ const CONTROLS: u64 = 64
 /// Ranges of skipped peer IDs that can still open.
 const SKIPS: u64 = 256
 
+/// Local streams that can wait to be opened on the wire.
+const LINE: u64 = 256
+
 const SYN: u16 = 1
 
 const ACK: u16 = 2
@@ -64,6 +67,10 @@ pub opaque type Connection {
     slots: u64,
     pending_max: u64,
     streams: List[Stream],
+    /// Local streams whose SYN is not sent, oldest first. The first `placed` are in `streams`. They
+    /// stay out of `control`, where they would crowd out the replies a peer is owed.
+    line: List[u32],
+    placed: u64,
     local_next: u64,
     remote_last: u32,
     skipped: List[Gap],
@@ -99,6 +106,7 @@ fn storage(n: u64) -> u64 {
 fn fixed() -> u64 {
     option.unwrap(charge.seq(bytes[Option[Header]], CONTROLS))
         + option.unwrap(charge.seq(bytes[Gap], SKIPS + 1))
+        + option.unwrap(charge.seq(bytes[u32], LINE))
         + storage(12)
         + storage(12 + QUANTUM)
 }
@@ -139,6 +147,8 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         slots: slots,
         pending_max: pending_max,
         streams: list.with_capacity(slots),
+        line: list.with_capacity(LINE),
+        placed: 0,
         local_next: if client {
             1
         } else {
@@ -284,13 +294,50 @@ fn remove(mut c: Connection, i: u64) {
     // Otherwise the next stream to open lands behind the cursor and waits for all the others.
     c.turn = std.order.min(c.turn, last)
     c.credited = std.order.min(c.credited, last)
+    seat(mut c)
 }
 
 fn abandoned(c: Connection, i: u64) -> bool {
     c.received_away && c.streams[i].pending && !c.streams[i].inbound
 }
 
+fn place_in_line(c: Connection, id: u32) -> Option[u64] {
+    for i in 0u64 .. list.len(c.line) {
+        if c.line[i] == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// Gives free places to waiting streams, before a peer's next SYN can take them.
+fn seat(mut c: Connection) {
+    while c.placed < list.len(c.line)
+        && !draining(c)
+        && active(c) < c.slots
+        && pending(c, false) < c.pending_max {
+        add(mut c, c.line[c.placed], false)
+        c.placed += 1
+    }
+}
+
+fn waiting(c: Connection, id: u32) -> bool {
+    match place_in_line(c, id) {
+        Some(i) => i >= c.placed,
+        None => false,
+    }
+}
+
 fn ready(c: Connection, id: u32) -> Result[u64, Error] {
+    if waiting(c, id) {
+        return Error(
+            if draining(c) {
+                Closed
+            } else {
+                Blocked
+            },
+        )
+    }
     let i = find(c, id)?
     if (c.dead || abandoned(c, i)) && c.streams[i].dispatched {
         return Error(Uncertain)
@@ -318,20 +365,22 @@ fn enqueue(mut c: Connection, kind: u8, flags: u16, id: u32, value: u32) -> Resu
     Ok(())
 }
 
+/// Without a free place the stream waits in line and its calls return `Blocked`. `reset` leaves the
+/// line and sends nothing.
 pub fn open_stream(mut c: Connection) -> Result[u32, Error] {
     if draining(c) {
         return Error(Closed)
     }
-    if active(c) == c.slots || c.local_next > 0xffffffff {
+    if c.local_next > 0xffffffff {
         return Error(Limit)
     }
-    if pending(c, false) == c.pending_max {
+    if list.len(c.line) == LINE {
         return Error(Blocked)
     }
     let id: u32 = int.narrow(c.local_next)
-    enqueue(mut c, 1, SYN, id, 0)?
     c.local_next += 2
-    add(mut c, id, false)
+    list.push(mut c.line, id)
+    seat(mut c)
     Ok(id)
 }
 
@@ -381,6 +430,14 @@ pub fn close(mut c: Connection, id: u32) -> Result[(), Error] {
 }
 
 pub fn reset(mut c: Connection, id: u32, code: u32) -> Result[(), Error] {
+    if let Some(k) = place_in_line(c, id) {
+        let _ = list.remove(mut c.line, k)
+        if k < c.placed {
+            c.placed -= 1
+            remove(mut c, find(c, id)?)
+        }
+        return Ok(())
+    }
     let i = find(c, id)?
     if let Some(reason) = c.streams[i].reset {
         return Error(Reset(reason))
@@ -391,6 +448,13 @@ pub fn reset(mut c: Connection, id: u32, code: u32) -> Result[(), Error] {
 }
 
 pub fn release(mut c: Connection, id: u32) -> Result[(), Error] {
+    if let Some(k) = place_in_line(c, id) {
+        // An open that has its place still goes out after our own GoAway.
+        if !c.dead && !c.received_away && (k < c.placed || !c.sent_away) {
+            return Error(Blocked)
+        }
+        return reset(mut c, id, 0)
+    }
     let i = find(c, id)?
     {
         let s = c.streams[i]
@@ -445,10 +509,18 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
     if c.dead {
         return None
     }
-    while let Some(h) = deque.pop_front(mut c.control) {
-        if c.received_away && h.kind == 1 && h.flags == SYN {
-            continue
-        }
+    seat(mut c)
+    let opening = c.placed > 0 && !c.received_away
+    // A reset goes first because it frees a place at the peer, which refuses opens after a GoAway.
+    let last = match deque.front(c.control) {
+        Some(h) => h.kind == 3,
+        None => true,
+    }
+    if opening && last {
+        c.placed -= 1
+        return Some(packet(1, SYN, list.remove(mut c.line, 0), 0, []))
+    }
+    if let Some(h) = deque.pop_front(mut c.control) {
         return Some(packet(h.kind, h.flags, h.id, h.value, []))
     }
     if let Some(take out) = probe(mut c) {

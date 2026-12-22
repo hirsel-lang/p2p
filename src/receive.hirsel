@@ -165,6 +165,7 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
             c.streams[i].over = deque.new()
             c.streams[i].tx = []
             c.streams[i].window = discard(c.streams[i].window)
+            seat(mut c)
         }
         return Ok(())
     }
@@ -178,6 +179,7 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
             return Error(Protocol)
         }
         c.streams[i].pending = false
+        seat(mut c)
     }
     if h.kind == 1 {
         // send reserves credit immediately, but only poll_output dispatches it.
