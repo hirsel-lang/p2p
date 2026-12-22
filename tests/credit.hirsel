@@ -22,6 +22,9 @@ type Remote {
 type Peer {
     streams: List[Remote],
     next: u32,
+    /// IDs it allocated and has not opened yet, and every ID it opened.
+    held: List[u32],
+    used: List[u32],
     away: bool,
     receiving: u64,
     left: u64,
@@ -131,8 +134,18 @@ fn act(mut c: yamux.Connection, mut p: Peer, a: Act) -> Result[(), String] {
         if p.left > 0 {
             return Ok(())
         }
-        let id = p.next
-        p.next += 2
+        // Concurrent opens put their first frames on the wire in any order.
+        for _ in 0u64 .. a.stream % 4 {
+            list.push(mut p.held, p.next)
+            p.next += 2
+        }
+        let id = if a.stream >= 4 && !list.is_empty(p.held) {
+            list.swap_remove(mut p.held, a.amount % list.len(p.held))
+        } else {
+            p.next += 2
+            p.next - 2
+        }
+        list.push(mut p.used, id)
         let room = !p.away && yamux.active(c) < yamux.capacity(c)
         fed(mut c, header(1, 1, id, 0))?
         need(
@@ -278,7 +291,7 @@ fn act(mut c: yamux.Connection, mut p: Peer, a: Act) -> Result[(), String] {
 }
 
 /// Ends every stream, then fills every slot and window again.
-fn baseline(mut c: yamux.Connection, mut p: Peer) -> Result[(), String] {
+fn baseline(mut c: yamux.Connection, mut p: Peer, end: u64) -> Result[(), String] {
     deliver(mut c, mut p, yamux.WINDOW)?
     drain(mut c, mut p)?
     for i in 0u64 .. list.len(p.streams) {
@@ -289,8 +302,12 @@ fn baseline(mut c: yamux.Connection, mut p: Peer) -> Result[(), String] {
         act(mut c, mut p, Act(kind: 7, stream: i, amount: 0))?
     }
     need(yamux.active(c) == 0, "a slot was kept")?
+    let again = p.used[end % list.len(p.used)]
     if p.away {
-        return Ok(())
+        return need(
+            yamux.feed(mut c, header(1, 1, again, 0)) == Error(Protocol),
+            "an ID was reused",
+        )
     }
     let first = list.len(p.streams)
     for i in first .. first + yamux.capacity(c) {
@@ -298,12 +315,19 @@ fn baseline(mut c: yamux.Connection, mut p: Peer) -> Result[(), String] {
         act(mut c, mut p, Act(kind: 4, stream: i, amount: yamux.WINDOW))?
         deliver(mut c, mut p, yamux.WINDOW)?
     }
+    if end % 2 == 1 {
+        return need(
+            yamux.feed(mut c, header(1, 1, again, 0)) == Error(Protocol),
+            "an ID was reused",
+        )
+    }
     // One byte past any window ends the connection.
     let id = p.streams[first].id
     need(yamux.feed(mut c, header(0, 0, id, 1)) == Error(Protocol), "a full window took a byte")
 }
 
-fn law(acts: List[Act]) -> Result[(), String] {
+fn law(run: (List[Act], u64)) -> Result[(), String] {
+    let (acts, end) = run
     let budget = result.unwrap(yamux.reservation(3))
     let mut c = result.unwrap(yamux.new(false, budget, 1))
     let mut pattern: Bytes = list.with_capacity(yamux.WINDOW + PATTERN)
@@ -313,6 +337,8 @@ fn law(acts: List[Act]) -> Result[(), String] {
     let mut p = Peer(
         streams: [],
         next: 1,
+        held: [],
+        used: [],
         away: false,
         receiving: 0,
         left: 0,
@@ -323,7 +349,7 @@ fn law(acts: List[Act]) -> Result[(), String] {
     for a in acts {
         act(mut c, mut p, a)?
     }
-    baseline(mut c, mut p)
+    baseline(mut c, mut p, end)
 }
 
 fn acts() -> std.prop.Gen[List[Act]] {
@@ -366,5 +392,5 @@ fn credit_is_conserved_on_the_wire() {
     c.cases = 300
     // The engine's reservation, and 1 MiB for the peer's own buffers.
     c.case_bytes = result.unwrap(yamux.reservation(3)) + 1048576
-    let _ = std.prop.check(c, acts(), law)
+    let _ = std.prop.check(c, std.prop.pair(acts(), std.prop.u64_in(0, 63)), law)
 }

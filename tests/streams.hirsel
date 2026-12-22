@@ -28,6 +28,13 @@ fn pair(mut a: yamux.Connection, mut b: yamux.Connection) -> u32 {
     id
 }
 
+fn syn(id: u32) -> Bytes {
+    let mut out: Bytes = [0, 1, 0, 1]
+    list.put_word_be(mut out, id)
+    list.append(mut out, [0, 0, 0, 0])
+    take out
+}
+
 @test
 fn header_vectors() {
     let mut server = connection(false)
@@ -452,4 +459,27 @@ fn reading_one_stream_does_not_take_the_others_turn() {
         }
     }
     assert(sent == [4u64, 4u64])
+}
+
+@test
+fn skipped_ids_are_forgotten_oldest_first() {
+    // Peer IDs 3, 7, 11, ... leave 257 ranges of one ID each, one more than is kept.
+    for (late, kept) in [(1u32, false), (5u32, true), (1025u32, true), (1027u32, false)] {
+        let mut c = connection(false)
+        for k in 0u32 .. 257 {
+            result.unwrap(yamux.feed(mut c, syn(4 * k + 3)))
+            let _ = yamux.poll_output(mut c)
+        }
+        assert(
+            yamux.feed(mut c, syn(late))
+                == if kept {
+                    Ok(())
+                } else {
+                    Error(Protocol)
+                },
+        )
+        if kept {
+            assert(yamux.feed(mut c, syn(late)) == Error(Protocol))
+        }
+    }
 }

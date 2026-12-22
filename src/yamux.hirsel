@@ -2,6 +2,9 @@ pub const PROTOCOL: String = "/yamux/1.0.0"
 
 const CONTROLS: u64 = 64
 
+/// Ranges of skipped peer IDs that can still open.
+const SKIPS: u64 = 256
+
 const SYN: u16 = 1
 
 const ACK: u16 = 2
@@ -45,6 +48,11 @@ type Stream {
     reset: Option[u32],
 }
 
+type Gap {
+    first: u32,
+    last: u32,
+}
+
 pub opaque type Connection {
     client: bool,
     slots: u64,
@@ -52,6 +60,7 @@ pub opaque type Connection {
     streams: List[Stream],
     local_next: u64,
     remote_last: u32,
+    skipped: List[Gap],
     turn: u64,
     credited: u64,
     control: Deque[Header],
@@ -72,7 +81,10 @@ fn storage(n: u64) -> u64 {
 }
 
 fn fixed() -> u64 {
-    option.unwrap(charge.seq(bytes[Option[Header]], CONTROLS)) + storage(12) + storage(12 + QUANTUM)
+    option.unwrap(charge.seq(bytes[Option[Header]], CONTROLS))
+        + option.unwrap(charge.seq(bytes[Gap], SKIPS + 1))
+        + storage(12)
+        + storage(12 + QUANTUM)
 }
 
 pub fn reservation(count: u64) -> Result[u64, Error] {
@@ -105,6 +117,7 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
             2
         },
         remote_last: 0,
+        skipped: [],
         turn: 0,
         credited: 0,
         control: deque.with_capacity(CONTROLS),
@@ -141,6 +154,53 @@ pub fn pending(c: Connection, inbound: bool) -> u64 {
         }
     }
     count
+}
+
+/// Takes a peer ID of the right parity. `false` is one that was used, or skipped and then displaced
+/// by `SKIPS` higher ranges.
+fn claim(mut c: Connection, id: u32) -> bool {
+    if id > c.remote_last {
+        let first = if c.remote_last > 0 {
+            c.remote_last + 2
+        } else if c.client {
+            2
+        } else {
+            1
+        }
+        if first < id {
+            if list.capacity(c.skipped) == 0 {
+                c.skipped = list.with_capacity(SKIPS + 1)
+            }
+            list.push(mut c.skipped, Gap(first: first, last: id - 2))
+        }
+        c.remote_last = id
+    } else {
+        let mut i = list.len(c.skipped)
+        while i > 0 && c.skipped[i - 1].first > id {
+            i -= 1
+        }
+        if i == 0 || c.skipped[i - 1].last < id {
+            return false
+        }
+        i -= 1
+        let last = c.skipped[i].last
+        if c.skipped[i].first == id {
+            if last == id {
+                let _ = list.remove(mut c.skipped, i)
+            } else {
+                c.skipped[i].first = id + 2
+            }
+        } else {
+            c.skipped[i].last = id - 2
+            if id < last {
+                list.insert(mut c.skipped, i + 1, Gap(first: id + 2, last: last))
+            }
+        }
+    }
+    if list.len(c.skipped) > SKIPS {
+        let _ = list.remove(mut c.skipped, 0)
+    }
+    true
 }
 
 fn add(mut c: Connection, id: u32, inbound: bool) {

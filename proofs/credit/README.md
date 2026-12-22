@@ -10,7 +10,7 @@ For every stream of every reachable connection:
 * **Return** (`read_credit_returns`, `blocked_peer_is_owed`, `updates_end`): unless an update is due, less than one 16 KiB frame of read credit is held back. A peer without credit is owed an update once 16 KiB of the ring is free. Without new reads, at most one update per stream follows, in any order.
 * **Two engines** (`round_trip`, `never_refused`): over an ordered carrier, neither end refuses the other's data or updates over credit.
 
-The model lets opens, headers, body pieces, reads, updates, half-closes, resets and slot removal happen in any order.
+The model lets opens, headers, body pieces, reads, updates, half-closes, resets and slot removal happen in any order. The peer may open its stream IDs in any order, but each only once.
 
 ## Broken arithmetic
 
@@ -19,6 +19,7 @@ The last section proves that five broken versions fail the laws the proof uses: 
 ## What is assumed
 
 * The transitions around the arithmetic are written by hand from `src/yamux.hirsel` and `src/receive.hirsel`: the remaining body length, the receiving stream, stream lookup and slot admission. The extractor does not accept those functions. The tests cover them.
+* A SYN is accepted only if its ID was never used on the connection. `claim` in `src/yamux.hirsel` decides that from the skipped ranges and is not extracted. The random credit test compares it with the peer's own list of IDs.
 * `new` admits `slots` only when `reservation(slots)` fits the budget, and `reservation` includes a window and a send slot for each. The proof takes that as its hypothesis.
 * Credit returns only if the caller keeps reading and draining `poll_output`. After a peer's FIN, a reset or an abandoned open, no update is due.
 * The Lean kernel, the extractor and its [prelude](https://github.com/hirsel-lang/hirsel/tree/main/tools/lean) are trusted. The file rejects any axiom other than `propext`, `Classical.choice` and `Quot.sound`.

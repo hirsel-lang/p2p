@@ -191,14 +191,15 @@ structure Stream where
   live : Bool
   ended : Bool
 
-/-- `side` is the parity of locally opened IDs, `next` the next of them, `last` the peer's last. -/
+/-- `side` is the parity of locally opened IDs and `next` the next of them. `used` holds the IDs the
+peer has opened, in any order, and 0, which names the session. -/
 structure Conn where
   streams : List Stream
   left : UInt64
   receiving : Nat
   side : Nat
   next : Nat
-  last : Nat
+  used : List Nat
 
 def set (streams : List Stream) (id : Nat) (f : Stream → Stream) : List Stream :=
   streams.map fun s => if s.id = id then f s else s
@@ -210,11 +211,11 @@ number of streams `new` funded. -/
 inductive Step (slots : Nat) : Conn → Conn → Prop
   | openLocal {c} : c.streams.length < slots →
       Step slots c { c with streams := c.streams ++ [fresh c.next], next := c.next + 2 }
-  | openRemote {c id} : c.left.toNat = 0 → id % 2 ≠ c.side → c.last < id →
+  | openRemote {c id} : c.left.toNat = 0 → id % 2 ≠ c.side → id ∉ c.used →
       c.streams.length < slots →
-      Step slots c { c with streams := c.streams ++ [fresh id], last := id }
-  | refuseRemote {c id} : c.left.toNat = 0 → id % 2 ≠ c.side → c.last < id →
-      Step slots c { c with last := id }
+      Step slots c { c with streams := c.streams ++ [fresh id], used := id :: c.used }
+  | refuseRemote {c id} : c.left.toNat = 0 → id % 2 ≠ c.side → id ∉ c.used →
+      Step slots c { c with used := id :: c.used }
   | drainHeader {c n} : c.left.toNat = 0 → n.toNat ≤ W →
       Step slots c { c with left := n, receiving := 0 }
   | header {c s n v} : c.left.toNat = 0 → s ∈ c.streams → s.live = true → s.ended = false →
@@ -240,8 +241,8 @@ inductive Step (slots : Nat) : Conn → Conn → Prop
   | remove {c id} : Step slots c { c with streams := c.streams.filter (·.id ≠ id) }
 
 inductive Reachable (slots : Nat) : Conn → Prop
-  | client : Reachable slots ⟨[], 0, 0, 1, 1, 0⟩
-  | server : Reachable slots ⟨[], 0, 0, 0, 2, 0⟩
+  | client : Reachable slots ⟨[], 0, 0, 1, 1, [0]⟩
+  | server : Reachable slots ⟨[], 0, 0, 0, 2, [0]⟩
   | step {c d} : Reachable slots c → Step slots c d → Reachable slots d
 
 def arriving (c : Conn) (id : Nat) : Nat := if id = c.receiving then c.left.toNat else 0
@@ -249,7 +250,7 @@ def arriving (c : Conn) (id : Nat) : Nat := if id = c.receiving then c.left.toNa
 /-- Credit the peer holds, body still arriving, unread, waiting to be returned, lost to a reset. -/
 def total (c : Conn) (s : Stream) : Nat := held s.window + arriving c s.id + s.lost
 
-def Issued (c : Conn) (id : Nat) : Prop := if id % 2 = c.side then id < c.next else id ≤ c.last
+def Issued (c : Conn) (id : Nat) : Prop := if id % 2 = c.side then id < c.next else id ∈ c.used
 
 structure Inv (slots : Nat) (c : Conn) : Prop where
   funded : ∀ s ∈ c.streams, total c s = W
@@ -260,6 +261,7 @@ structure Inv (slots : Nat) (c : Conn) : Prop where
   known : Issued c c.receiving
   parity : c.next % 2 = c.side
   some_next : 0 < c.next
+  session : 0 ∈ c.used
   admitted : c.streams.length ≤ slots
 
 theorem mem_set {l : List Stream} {id : Nat} {f : Stream → Stream} {t : Stream}
@@ -332,24 +334,27 @@ theorem change {slots : Nat} {c : Conn} (inv : Inv slots c) {s : Stream} (hs : s
   known := known
   parity := inv.parity
   some_next := inv.some_next
+  session := inv.session
   admitted := by
     show (set c.streams s.id f).length ≤ slots
     simpa [set] using inv.admitted
 
-theorem issued_later {c : Conn} {next last i : Nat} (grows : c.next ≤ next ∧ c.last ≤ last)
-    (h : Issued c i) : Issued { c with next, last } i := by
+theorem issued_later {c : Conn} {next i : Nat} {used : List Nat}
+    (grows : c.next ≤ next ∧ c.used ⊆ used) (h : Issued c i) : Issued { c with next, used } i := by
   unfold Issued at h ⊢
-  by_cases p : i % 2 = c.side <;> simp only [p, ite_true, ite_false] at h ⊢ <;> omega
+  by_cases p : i % 2 = c.side <;> simp only [p, ite_true, ite_false] at h ⊢
+  · omega
+  · exact grows.2 h
 
 /-- A new stream starts with a whole window and an ID no stream or body has used. -/
-theorem opened {slots : Nat} {c : Conn} (inv : Inv slots c) {id next last : Nat}
-    (new : ¬ Issued c id) (grows : c.next ≤ next ∧ c.last ≤ last) (parity : next % 2 = c.side)
-    (now : if id % 2 = c.side then id < next else id ≤ last) (room : c.streams.length < slots)
+theorem opened {slots : Nat} {c : Conn} (inv : Inv slots c) {id next : Nat}
+    {used : List Nat} (new : ¬ Issued c id) (grows : c.next ≤ next ∧ c.used ⊆ used) (parity : next % 2 = c.side)
+    (now : if id % 2 = c.side then id < next else id ∈ used) (room : c.streams.length < slots)
     (real : id ≠ 0) :
-    Inv slots { c with streams := c.streams ++ [fresh id], next, last } := by
-  have older : ∀ i, Issued c i → Issued { c with next, last } i := fun _ => issued_later grows
+    Inv slots { c with streams := c.streams ++ [fresh id], next, used } := by
+  have older : ∀ i, Issued c i → Issued { c with next, used } i := fun _ => issued_later grows
   refine ⟨?_, ?_, ?_, ?_, ?_, older _ inv.known, parity,
-    Nat.lt_of_lt_of_le inv.some_next grows.1, by simpa using Nat.succ_le_of_lt room⟩
+    Nat.lt_of_lt_of_le inv.some_next grows.1, grows.2 inv.session, by simpa using Nat.succ_le_of_lt room⟩
   · intro s hs
     rcases List.mem_append.mp hs with old | hs
     · exact inv.funded s old
@@ -420,27 +425,28 @@ theorem step_keeps {slots : Nat} {c d : Conn} (inv : Inv slots c) (h : Step slot
   cases h with
   | openLocal room =>
     have p := inv.parity
-    refine opened inv ?_ ⟨by omega, Nat.le_refl _⟩ (by omega) ?_ room
+    refine opened inv ?_ ⟨by omega, fun _ h => h⟩ (by omega) ?_ room
       (Nat.ne_of_gt inv.some_next)
     · simp [Issued, p]
     · simp [p]
-  | openRemote _ side above room =>
-    refine opened inv ?_ ⟨Nat.le_refl _, by omega⟩ inv.parity ?_ room (by omega)
-    · simp only [Issued, side, ite_false]
-      omega
+  | openRemote _ side unused room =>
+    refine opened inv ?_ ⟨Nat.le_refl _, List.subset_cons_self _ _⟩ inv.parity ?_ room
+      (fun e => unused (e ▸ inv.session))
+    · simpa only [Issued, side, ite_false] using unused
     · simp [side]
-  | refuseRemote _ side above =>
-    have grows := And.intro (Nat.le_refl c.next) (Nat.le_of_lt above)
+  | @refuseRemote id _ _ _ =>
+    have grows := And.intro (Nat.le_refl c.next) (List.subset_cons_self id c.used)
     exact ⟨inv.funded, inv.dropped, inv.unique, fun s hs => issued_later grows (inv.issued s hs), inv.real,
       issued_later grows inv.known,
-      inv.parity, inv.some_next, inv.admitted⟩
+      inv.parity, inv.some_next, grows.2 inv.session, inv.admitted⟩
   | drainHeader z small =>
     have zero : Issued c 0 := by
-      have := inv.some_next
       unfold Issued
-      split <;> omega
+      split
+      · exact inv.some_next
+      · exact inv.session
     refine ⟨?_, inv.dropped, inv.unique, inv.issued, inv.real, zero, inv.parity,
-      inv.some_next, inv.admitted⟩
+      inv.some_next, inv.session, inv.admitted⟩
     intro s hs
     have := inv.funded s hs
     rw [total, idle z] at this
@@ -467,7 +473,7 @@ theorem step_keeps {slots : Nat} {c d : Conn} (inv : Inv slots c) (h : Step slot
       simp [arriving, same ▸ ne]
   | drainBody none split =>
     refine ⟨?_, inv.dropped, inv.unique, inv.issued, inv.real, inv.known,
-      inv.parity, inv.some_next, inv.admitted⟩
+      inv.parity, inv.some_next, inv.session, inv.admitted⟩
     intro s hs
     have := inv.funded s hs
     simpa [total, arriving, none s hs] using this
@@ -504,13 +510,13 @@ theorem step_keeps {slots : Nat} {c d : Conn} (inv : Inv slots c) (h : Step slot
       fun s hs => inv.dropped s (List.mem_filter.mp hs).1,
       inv.unique.sublist ((List.filter_sublist).map _),
       fun s hs => inv.issued s (List.mem_filter.mp hs).1,
-      fun s hs => inv.real s (List.mem_filter.mp hs).1, inv.known, inv.parity, inv.some_next,
+      fun s hs => inv.real s (List.mem_filter.mp hs).1, inv.known, inv.parity, inv.some_next, inv.session,
       Nat.le_trans (List.length_filter_le _ _) inv.admitted⟩
 
 theorem reachable_inv {slots : Nat} {c : Conn} (h : Reachable slots c) : Inv slots c := by
   induction h with
-  | client => exact ⟨by simp, by simp, by simp, by simp, by simp, by simp [Issued], rfl, by simp, by simp⟩
-  | server => exact ⟨by simp, by simp, by simp, by simp, by simp, by simp [Issued], rfl, by simp, by simp⟩
+  | client => exact ⟨by simp, by simp, by simp, by simp, by simp, by simp [Issued], rfl, by simp, by simp, by simp⟩
+  | server => exact ⟨by simp, by simp, by simp, by simp, by simp, by simp [Issued], rfl, by simp, by simp, by simp⟩
   | step _ s ih => exact step_keeps ih s
 
 /-! ## What follows for every reachable connection -/

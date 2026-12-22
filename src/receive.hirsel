@@ -80,10 +80,9 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
         c.fin = false
     }
     if syn {
-        if (h.id % 2 == 1) == c.client || h.id <= c.remote_last {
+        if (h.id % 2 == 1) == c.client || !claim(mut c, h.id) {
             return Error(Protocol)
         }
-        c.remote_last = h.id
         if draining(c) || active(c) == c.slots || pending(c, true) == c.pending_max {
             enqueue(mut c, 1, RST, h.id, 0)?
             return Ok(())
