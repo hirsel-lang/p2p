@@ -3,14 +3,14 @@ fn store(mut s: Stream, data: Bytes) {
         s.rx = list.with_capacity(WINDOW)
         list.fill(mut s.rx, WINDOW, 0)
     }
-    let tail = (s.head + s.buffered) % WINDOW
+    let tail = (s.head + s.window.buffered) % WINDOW
     let n = list.len(data)
     let first = std.order.min(n, WINDOW - tail)
     list.copy_from_slice(mut s.rx, tail, list.slice(data, 0, first))
     if first < n {
         list.copy_from_slice(mut s.rx, 0, list.slice(data, first, n))
     }
-    s.buffered += n
+    s.window = arrive(s.window, n)
 }
 
 pub fn recv(mut c: Connection, id: u32, max_bytes: u64) -> Result[Bytes, Error] {
@@ -18,7 +18,7 @@ pub fn recv(mut c: Connection, id: u32, max_bytes: u64) -> Result[Bytes, Error] 
         return Error(Limit)
     }
     let i = ready(c, id)?
-    let n = std.order.min(c.streams[i].buffered, max_bytes)
+    let (window, n) = read(c.streams[i].window, max_bytes)
     if n == 0 && !c.streams[i].remote_fin {
         return Error(Blocked)
     }
@@ -29,8 +29,7 @@ pub fn recv(mut c: Connection, id: u32, max_bytes: u64) -> Result[Bytes, Error] 
     if n > first {
         list.append(mut out, list.slice(c.streams[i].rx, 0, n - first))
     }
-    c.streams[i].buffered -= n
-    c.streams[i].consumed += n
+    c.streams[i].window = window
     c.streams[i].head = (head + n) % WINDOW
     Ok(take out)
 }
@@ -105,7 +104,7 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
             c.streams[i].pending = false
             c.streams[i].rx = []
             c.streams[i].tx = []
-            c.streams[i].buffered = 0
+            c.streams[i].window = discard(c.streams[i].window)
         }
         return Ok(())
     }
@@ -122,15 +121,18 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
     }
     if h.kind == 1 {
         // send reserves credit immediately, but only poll_output dispatches it.
-        if n + c.streams[i].available + list.len(c.streams[i].tx) > 0xffffffff {
+        let Some(available) = widen(c.streams[i].available, list.len(c.streams[i].tx), n) else {
             return Error(Protocol)
         }
-        c.streams[i].available += n
+        c.streams[i].available = available
     } else {
-        if c.streams[i].remote_fin || n > c.streams[i].credit {
+        if c.streams[i].remote_fin {
             return Error(Protocol)
         }
-        c.streams[i].credit -= n
+        let Some(window) = admit(c.streams[i].window, n) else {
+            return Error(Protocol)
+        }
+        c.streams[i].window = window
         c.receiving = h.id
         c.fin = fin
         if n > 0 {

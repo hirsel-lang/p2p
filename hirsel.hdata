@@ -13,6 +13,7 @@ pkg_v1.Workspace(members: ["tools", "tools/mixed"], root_package: Some(Package(
         ("src/ping.hirsel", "ping"),
         ("src/noise_wire.hirsel", "noise_wire"),
         ("src/identify.hirsel", "identify"),
+        ("src/credit.hirsel", "yamux"),
         ("src/yamux.hirsel", "yamux"),
         ("src/receive.hirsel", "yamux"),
         ("src/tcp.hirsel", "tcp"),

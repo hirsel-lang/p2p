@@ -1,0 +1,81 @@
+pub const WINDOW: u64 = 262144
+
+pub const QUANTUM: u64 = 16384
+
+/// A stream's receive budget. `credit` is what the peer may still send, `buffered` is unread and
+/// `consumed` is read but not yet returned. These and the body still arriving add up to `WINDOW`.
+type Window {
+    credit: u64,
+    buffered: u64,
+    consumed: u64,
+}
+
+fn whole() -> Window {
+    Window(credit: WINDOW, buffered: 0, consumed: 0)
+}
+
+/// Commits credit to a body of `n` bytes. `None` is a peer that exceeded its window.
+fn admit(w: Window, n: u64) -> Option[Window] {
+    match int.checked_sub(w.credit, n) {
+        Some(credit) => Some(Window(credit: credit, buffered: w.buffered, consumed: w.consumed)),
+        None => None,
+    }
+}
+
+fn arrive(w: Window, n: u64) -> Window {
+    Window(credit: w.credit, buffered: w.buffered + n, consumed: w.consumed)
+}
+
+/// Reads up to `limit` bytes and says how many.
+fn read(w: Window, limit: u64) -> (Window, u64) {
+    match int.checked_sub(w.buffered, limit) {
+        Some(
+            rest,
+        ) => (Window(credit: w.credit, buffered: rest, consumed: w.consumed + limit), limit),
+        None => (
+            Window(credit: w.credit, buffered: 0, consumed: w.consumed + w.buffered),
+            w.buffered,
+        ),
+    }
+}
+
+/// Drops the unread bytes of a stream that is being reset. Their credit is never returned.
+fn discard(w: Window) -> Window {
+    Window(credit: w.credit, buffered: 0, consumed: w.consumed)
+}
+
+/// Returns the consumed bytes to the peer and says how many go on the wire. `None` is less than a
+/// frame of them: crumbs would crowd a slow return path and come back as crumb-sized frames. A
+/// sender out of credit still hears of more, because a whole window is then left to read.
+fn grant(w: Window) -> Option[(Window, u64)] {
+    if w.consumed < QUANTUM {
+        return None
+    }
+    Some((Window(credit: w.credit + w.consumed, buffered: w.buffered, consumed: 0), w.consumed))
+}
+
+/// Takes credit for as many of `offered` bytes as fit beside `queued` ones, and says how many.
+fn spend(available: u64, queued: u64, offered: u64) -> (u64, u64) {
+    let room = match int.checked_sub(QUANTUM, queued) {
+        Some(room) => room,
+        None => 0,
+    }
+    let want = if offered < room {
+        offered
+    } else {
+        room
+    }
+    match int.checked_sub(available, want) {
+        Some(rest) => (rest, want),
+        None => (0, available),
+    }
+}
+
+/// Adds an update of `n`. `None` is a window past `u32::MAX`, counting `queued` bytes that have
+/// left `available` but not the connection.
+fn widen(available: u64, queued: u64, n: u64) -> Option[u64] {
+    if n + available + queued > 0xffffffff {
+        return None
+    }
+    Some(available + n)
+}

@@ -1,9 +1,5 @@
 pub const PROTOCOL: String = "/yamux/1.0.0"
 
-pub const WINDOW: u64 = 262144
-
-pub const QUANTUM: u64 = 16384
-
 const CONTROLS: u64 = 64
 
 const SYN: u16 = 1
@@ -39,9 +35,7 @@ type Stream {
     pending: bool,
     rx: Bytes,
     head: u64,
-    buffered: u64,
-    credit: u64,
-    consumed: u64,
+    window: Window,
     remote_fin: bool,
     tx: Bytes,
     available: u64,
@@ -158,9 +152,7 @@ fn add(mut c: Connection, id: u32, inbound: bool) {
             pending: true,
             rx: [],
             head: 0,
-            buffered: 0,
-            credit: WINDOW,
-            consumed: 0,
+            window: whole(),
             remote_fin: false,
             tx: [],
             available: WINDOW,
@@ -262,8 +254,7 @@ pub fn send(mut c: Connection, id: u32, data: Bytes) -> Result[u64, Error] {
     if c.streams[i].closing {
         return Error(Closed)
     }
-    let room = QUANTUM - list.len(c.streams[i].tx)
-    let n = std.order.min(std.order.min(room, c.streams[i].available), list.len(data))
+    let (available, n) = spend(c.streams[i].available, list.len(c.streams[i].tx), list.len(data))
     if n == 0 {
         if list.is_empty(data) {
             return Ok(0)
@@ -274,7 +265,7 @@ pub fn send(mut c: Connection, id: u32, data: Bytes) -> Result[u64, Error] {
         c.streams[i].tx = list.with_capacity(QUANTUM)
     }
     list.append(mut c.streams[i].tx, list.slice(data, 0, n))
-    c.streams[i].available -= n
+    c.streams[i].available = available
     Ok(n)
 }
 
@@ -301,7 +292,7 @@ pub fn release(mut c: Connection, id: u32) -> Result[(), Error] {
         if !c.dead
             && !abandoned(c, i)
             && s.reset == None
-            && !(s.local_fin && s.remote_fin && s.buffered == 0) {
+            && !(s.local_fin && s.remote_fin && s.window.buffered == 0) {
             return Error(Blocked)
         }
     }
@@ -358,15 +349,11 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
     let count = active(c)
     for k in 0u64 .. count {
         let i = (c.credited + k) % count
-        let delta = c.streams[i].consumed
-        // Crumbs would crowd a slow return path and come back as crumb-sized frames. A sender
-        // out of credit still hears of more, because a whole window is then left to read.
-        if delta >= QUANTUM
-            && !abandoned(c, i)
-            && !c.streams[i].remote_fin
-            && c.streams[i].reset == None {
-            c.streams[i].consumed = 0
-            c.streams[i].credit += delta
+        if abandoned(c, i) || c.streams[i].remote_fin || c.streams[i].reset != None {
+            continue
+        }
+        if let Some((window, delta)) = grant(c.streams[i].window) {
+            c.streams[i].window = window
             c.credited = i + 1
             return Some(packet(1, 0, c.streams[i].id, int.narrow(delta), []))
         }

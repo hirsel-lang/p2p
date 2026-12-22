@@ -30,6 +30,8 @@ One owner calls `yamux.new(client, budget, pending_max)`. Allocate the budget fr
 4. Normal GoAway stops new opens. Established streams drain. After remote GoAway, unsent pending opens stop and previously dispatched unacknowledged writes are uncertain. Call `disconnect` on transport loss and inspect `uncertain` before releasing slots. Handing payload to the writer counts as possible execution even before ACK. Neither an ACK nor a transport reply proves application completion. Only the application can resolve uncertainty or authorize replay.
 5. The optional `tcp.flush` and `tcp.pump` use caller-owned split socket halves and a deadline. One pump flushes, reads up to 16 KiB and flushes reactions. This synchronous driver can wait on a blocked writer. Full-duplex event loops can drive the engine directly over their own transports.
 
+[`proofs/credit`](proofs/credit/README.md) proves in Lean that receive credit is conserved, stays inside the budget and is returned once read.
+
 ## Noise scope
 
 `noise_wire.frame` prefixes a nonempty message of up to 65535 bytes with its big-endian length. Payloads for messages two and three carry identity key, signature and optional certificate hashes and muxer lists. `verify_ed25519` checks the expected identity and the signature over the public static key with the libp2p domain prefix. Process extensions only after authentication and completion. Choose the first common initiator preference, fall back to multistream on an absent list, and abort on disjoint lists.
