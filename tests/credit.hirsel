@@ -1,0 +1,370 @@
+const PATTERN: u64 = 251
+
+/// One stream as a peer on the wire sees it. Nothing here is read from the engine.
+type Remote {
+    id: u32,
+    /// Bytes it may still send.
+    credit: u64,
+    sent: u64,
+    arrived: u64,
+    read: u64,
+    /// Read by the application and not yet returned.
+    owed: u64,
+    fin: bool,
+    /// Bytes it let the engine send, and what the application handed over and the wire carried.
+    allowed: u64,
+    written: u64,
+    received: u64,
+    open: bool,
+    reset: bool,
+}
+
+type Peer {
+    streams: List[Remote],
+    next: u32,
+    away: bool,
+    receiving: u64,
+    left: u64,
+    fin: bool,
+    pattern: Bytes,
+}
+
+type Act {
+    kind: u64,
+    stream: u64,
+    amount: u64,
+}
+
+fn header(kind: u8, flags: u16, id: u32, value: u64) -> Bytes {
+    let mut out: Bytes = [0, kind]
+    list.put_word_be(mut out, flags)
+    list.put_word_be(mut out, id)
+    let value: u32 = int.narrow(value)
+    list.put_word_be(mut out, value)
+    take out
+}
+
+fn body(p: Peer, id: u32, at: u64, n: u64) -> Bytes {
+    let start = (at + 7 * int.widen(id)) % PATTERN
+    let mut out: Bytes = list.with_capacity(n)
+    list.append(mut out, list.slice(p.pattern, start, start + n))
+    take out
+}
+
+fn need(ok: bool, why: String) -> Result[(), String] {
+    if ok {
+        Ok(())
+    } else {
+        Error(string.from(why))
+    }
+}
+
+fn fed(mut c: yamux.Connection, data: Bytes) -> Result[(), String] {
+    need(yamux.feed(mut c, data) == Ok(()), "a legal frame was refused")
+}
+
+/// Delivers up to `n` more bytes of the body under way.
+fn deliver(mut c: yamux.Connection, mut p: Peer, n: u64) -> Result[(), String] {
+    let k = std.order.min(n, p.left)
+    if k == 0 {
+        return Ok(())
+    }
+    let i = p.receiving
+    fed(mut c, body(p, p.streams[i].id, p.streams[i].arrived, k))?
+    p.streams[i].arrived += k
+    p.left -= k
+    if p.left == 0 && p.fin {
+        p.streams[i].fin = true
+    }
+    Ok(())
+}
+
+/// Takes every frame the engine has and charges it to the peer's own books.
+fn drain(mut c: yamux.Connection, mut p: Peer) -> Result[(), String] {
+    while let Some(frame) = yamux.poll_output(mut c) {
+        let kind = frame[1]
+        let flags: u16 = list.word_be(frame, 2)
+        let id: u32 = list.word_be(frame, 4)
+        let raw: u32 = list.word_be(frame, 8)
+        let value: u64 = int.widen(raw)
+        if kind == 1 && flags == 8 {
+            continue
+        }
+        let mut at = list.len(p.streams)
+        for i in 0u64 .. list.len(p.streams) {
+            if p.streams[i].id == id {
+                at = i
+            }
+        }
+        need(at < list.len(p.streams), "a frame names a stream that was refused")?
+        if kind == 1 && flags == 2 {
+            need(value == 0, "an ACK carries credit")?
+            continue
+        }
+        need(flags == 0 && p.streams[at].open, "a frame follows a reset")?
+        if kind == 1 {
+            need(value > 0 && value <= p.streams[at].owed, "more credit returned than was read")?
+            p.streams[at].owed -= value
+            p.streams[at].credit += value
+        } else {
+            need(value <= p.streams[at].allowed, "the peer's window was overrun")?
+            let want = body(p, id, p.streams[at].received, value)
+            need(list.slice(frame, 12, list.len(frame)) == want, "written bytes changed")?
+            p.streams[at].allowed -= value
+            p.streams[at].received += value
+        }
+    }
+    for s in p.streams {
+        if s.open {
+            need(s.fin || s.owed < yamux.QUANTUM, "a frame of read credit was not returned")?
+            need(
+                s.allowed == 0 || s.received == s.written,
+                "a write waits although the peer has room",
+            )?
+        }
+    }
+    Ok(())
+}
+
+fn act(mut c: yamux.Connection, mut p: Peer, a: Act) -> Result[(), String] {
+    if a.kind == 0 {
+        if p.left > 0 {
+            return Ok(())
+        }
+        let id = p.next
+        p.next += 2
+        let room = !p.away && yamux.active(c) < yamux.capacity(c)
+        fed(mut c, header(1, 1, id, 0))?
+        need(
+            yamux.accept_stream(mut c)
+                == if room {
+                    Ok(id)
+                } else {
+                    Error(Blocked)
+                },
+            "admission does not follow free slots",
+        )?
+        if room {
+            list.push(
+                mut p.streams,
+                Remote(
+                    id: id,
+                    credit: yamux.WINDOW,
+                    sent: 0,
+                    arrived: 0,
+                    read: 0,
+                    owed: 0,
+                    fin: false,
+                    allowed: yamux.WINDOW,
+                    written: 0,
+                    received: 0,
+                    open: true,
+                    reset: false,
+                ),
+            )
+        }
+        return Ok(())
+    }
+    if a.kind == 1 {
+        return deliver(mut c, mut p, a.amount)
+    }
+    if a.kind == 2 {
+        return drain(mut c, mut p)
+    }
+    if a.kind == 3 {
+        if p.left == 0 {
+            p.away = true
+            fed(mut c, header(3, 0, 0, 0))?
+        }
+        return Ok(())
+    }
+    if list.is_empty(p.streams) {
+        return Ok(())
+    }
+    let i = a.stream % list.len(p.streams)
+    let id = p.streams[i].id
+    if a.kind <= 6 {
+        // Data, possibly the last, also after the engine reset the stream.
+        if p.left == 0 && !p.streams[i].fin && !p.streams[i].reset {
+            let n = std.order.min(a.amount, p.streams[i].credit)
+            fed(
+                mut c,
+                header(
+                    0,
+                    if a.kind == 6 {
+                        4
+                    } else {
+                        0
+                    },
+                    id,
+                    n,
+                ),
+            )?
+            p.streams[i].credit -= n
+            p.streams[i].sent += n
+            p.receiving = i
+            p.left = n
+            p.fin = a.kind == 6
+            if n == 0 {
+                p.streams[i].fin = p.fin
+            }
+            return deliver(mut c, mut p, a.stream * 8192)
+        }
+        return Ok(())
+    }
+    if a.kind == 7 {
+        // The peer resets, sometimes a stream the engine has just reset.
+        if p.left == 0 && !p.streams[i].reset {
+            fed(mut c, header(1, 8, id, 5))?
+            p.streams[i].reset = true
+            if p.streams[i].open {
+                p.streams[i].open = false
+                need(yamux.recv(mut c, id, 1) == Error(Reset(5)), "a reset stream is readable")?
+                need(yamux.release(mut c, id) == Ok(()), "a reset stream keeps its slot")?
+            }
+        }
+        return Ok(())
+    }
+    if !p.streams[i].open {
+        return Ok(())
+    }
+    if a.kind == 8 {
+        need(yamux.reset(mut c, id, 9) == Ok(()), "a live stream cannot be reset")?
+        p.streams[i].open = false
+        return Ok(())
+    }
+    if a.kind == 9 {
+        if p.left == 0 {
+            p.streams[i].allowed += a.amount
+            fed(mut c, header(1, 0, id, a.amount))?
+        }
+        return Ok(())
+    }
+    if a.kind == 10 {
+        let queued = p.streams[i].written - p.streams[i].received
+        let n = std.order.min(
+            std.order.min(yamux.QUANTUM - queued, p.streams[i].allowed - queued),
+            a.amount,
+        )
+        let got = yamux.send(mut c, id, body(p, id, p.streams[i].written, a.amount))
+        need(
+            got
+                == if n == 0 && a.amount > 0 {
+                    Error(Blocked)
+                } else {
+                    Ok(n)
+                },
+            "a write took a wrong share of the window",
+        )?
+        p.streams[i].written += n
+        return Ok(())
+    }
+    let unread = p.streams[i].arrived - p.streams[i].read
+    let limit = std.order.max(a.amount, 1)
+    let n = std.order.min(unread, limit)
+    let want = body(p, id, p.streams[i].read, n)
+    need(
+        yamux.recv(mut c, id, limit)
+            == if n == 0 && !p.streams[i].fin {
+                Error(Blocked)
+            } else {
+                Ok(take want)
+            },
+        "read bytes changed",
+    )?
+    p.streams[i].read += n
+    p.streams[i].owed += n
+    Ok(())
+}
+
+/// Ends every stream, then fills every slot and window again.
+fn baseline(mut c: yamux.Connection, mut p: Peer) -> Result[(), String] {
+    deliver(mut c, mut p, yamux.WINDOW)?
+    drain(mut c, mut p)?
+    for i in 0u64 .. list.len(p.streams) {
+        act(mut c, mut p, Act(kind: 11, stream: i, amount: yamux.WINDOW))?
+        drain(mut c, mut p)?
+        let s = p.streams[i]
+        need(!s.open || s.fin || s.credit + s.owed == yamux.WINDOW, "the window did not come back")?
+        act(mut c, mut p, Act(kind: 7, stream: i, amount: 0))?
+    }
+    need(yamux.active(c) == 0, "a slot was kept")?
+    if p.away {
+        return Ok(())
+    }
+    let first = list.len(p.streams)
+    for i in first .. first + yamux.capacity(c) {
+        act(mut c, mut p, Act(kind: 0, stream: 0, amount: 0))?
+        act(mut c, mut p, Act(kind: 4, stream: i, amount: yamux.WINDOW))?
+        deliver(mut c, mut p, yamux.WINDOW)?
+    }
+    // One byte past any window ends the connection.
+    let id = p.streams[first].id
+    need(yamux.feed(mut c, header(0, 0, id, 1)) == Error(Protocol), "a full window took a byte")
+}
+
+fn law(acts: List[Act]) -> Result[(), String] {
+    let budget = result.unwrap(yamux.reservation(3))
+    let mut c = result.unwrap(yamux.new(false, budget, 1))
+    let mut pattern: Bytes = list.with_capacity(yamux.WINDOW + PATTERN)
+    for i in 0u64 .. yamux.WINDOW + PATTERN {
+        list.push(mut pattern, int.narrow(i % PATTERN))
+    }
+    let mut p = Peer(
+        streams: [],
+        next: 1,
+        away: false,
+        receiving: 0,
+        left: 0,
+        fin: false,
+        pattern: take pattern,
+    )
+    act(mut c, mut p, Act(kind: 0, stream: 0, amount: 0))?
+    for a in acts {
+        act(mut c, mut p, a)?
+    }
+    baseline(mut c, mut p)
+}
+
+fn acts() -> std.prop.Gen[List[Act]] {
+    let amount = std
+        .prop
+        .one_of([
+        std.prop.u64_in(0, 64),
+        std.prop.u64_in(yamux.QUANTUM - 1, yamux.QUANTUM + 1),
+        std.prop.u64_in(0, yamux.WINDOW),
+    ])
+    std.prop.list_of(
+        std.prop.map(
+            std.prop.triple(
+                std.prop.one_of([std.prop.u64_in(0, 11), std.prop.u64_in(9, 14)]),
+                std.prop.u64_in(0, 7),
+                take amount,
+            ),
+            fn(t: (u64, u64, u64)) -> Act {
+                let (kind, stream, amount) = t
+                // The usual traffic is more likely than an end.
+                Act(
+                    kind: if kind > 11 {
+                        [1u64, 2u64, 4u64][kind - 12]
+                    } else {
+                        kind
+                    },
+                    stream: stream,
+                    amount: amount,
+                )
+            },
+        ),
+        0,
+        60,
+    )
+}
+
+@test
+fn credit_is_conserved_on_the_wire() {
+    let mut c = std.prop.config()
+    c.cases = 300
+    // The engine's reservation, and 1 MiB for the peer's own buffers.
+    c.case_bytes = result.unwrap(yamux.reservation(3)) + 1048576
+    let _ = std.prop.check(c, acts(), law)
+}

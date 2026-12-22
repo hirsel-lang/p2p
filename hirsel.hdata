@@ -25,6 +25,8 @@ pkg_v1.Workspace(members: ["tools", "tools/mixed"], root_package: Some(Package(
         sources: [
             ("tests/vectors.hirsel", "vectors"),
             ("tests/streams.hirsel", "streams"),
+            ("tests/credit.hirsel", "credit"),
+            ("tests/exhaustion.hirsel", "yamux"),
             ("tests/driver.hirsel", "driver"),
         ],
         root_limit: Some(16777216),

@@ -1,0 +1,15 @@
+@test
+fn last_stream_ids() {
+    // Reaching these through open_stream takes two billion opens.
+    for (client, last) in [(true, 0xffffffffu32), (false, 0xfffffffeu32)] {
+        let mut c = result.unwrap(new(client, result.unwrap(reservation(3)), 3))
+        c.local_next = int.widen(last - 2)
+        assert(open_stream(mut c) == Ok(last - 2))
+        assert(open_stream(mut c) == Ok(last))
+        assert(open_stream(mut c) == Error(Limit))
+        assert(send(mut c, last, b"x") == Ok(1))
+        result.unwrap(reset(mut c, last, 0))
+        assert(open_stream(mut c) == Error(Limit))
+        assert(!draining(c) && active(c) == 1)
+    }
+}

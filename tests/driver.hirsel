@@ -4,15 +4,16 @@ type Link: send {
     tasks: Tasks,
     clock: Clock,
     plan: std.sim.world.Plan,
+    fragment: u64,
 }
 
 fn serve(take link: Link) waits {
-    let Link(port: take port, network, tasks, clock, plan: take initial) = take link
+    let Link(port: take port, network, tasks, clock, plan: take initial, fragment) = take link
     let mut plan = take initial
     let mut sim = std
         .sim
         .net
-        .new(std.sim.net.Config(queue_bytes: 256, fragment_bytes: 3, latency_ns: 0))
+        .new(std.sim.net.Config(queue_bytes: 256, fragment_bytes: fragment, latency_ns: 0))
     std.sim.net.set_source(mut sim, V4(127, 0, 0, 1))
     let _ = std.sim.net.serve(tasks, network, sim, mut plan, clock, take port)
 }
@@ -32,7 +33,7 @@ fn fragmented_tcp(tasks: Tasks) waits {
     let mut service = task.spawn(
         tasks,
         bytes 4194304,
-        Link(port: take port, network, tasks, clock, plan: take plan),
+        Link(port: take port, network, tasks, clock, plan: take plan, fragment: 3),
         serve,
     )
     let until: Until = At(clock, 1000000000)
@@ -80,4 +81,154 @@ fn fragmented_tcp(tasks: Tasks) waits {
     task.cancel(mut service)
     let _ = task.join(take service)
     let _ = task.join(take ticker)
+}
+
+type Fault: plain = Deadline | Abort | Cancel | Close
+
+type Cut: send + plain {
+    fault: Fault,
+    /// Bytes the peer takes before the fault. Two opens fill 24, so the first body is under way.
+    taken: u64,
+    fragment: u64,
+}
+
+type Writer: send {
+    output: WriteHalf,
+    until: Until,
+}
+
+fn busy() -> (yamux.Connection, u32, u32) {
+    let mut c = result.unwrap(yamux.new(true, result.unwrap(yamux.reservation(2)), 2))
+    let sent = result.unwrap(yamux.open_stream(mut c))
+    let queued = result.unwrap(yamux.open_stream(mut c))
+    let mut block: Bytes = []
+    list.fill(mut block, yamux.QUANTUM, 7)
+    assert(yamux.send(mut c, sent, block) == Ok(yamux.QUANTUM))
+    assert(yamux.send(mut c, queued, block) == Ok(yamux.QUANTUM))
+    (take c, sent, queued)
+}
+
+/// Waits in the middle of the first body until the fault ends the write.
+fn interrupted(take w: Writer) -> Result[(), String] waits {
+    let Writer(output: take output, until) = take w
+    let mut output = take output
+    let (take c, sent, queued) = busy()
+    let mut c = take c
+    if tcp.flush(mut c, mut output, until) != Error(Uncertain) {
+        return Error("a cut write is not uncertain")
+    }
+    if yamux.poll_output(mut c) != None || tcp.flush(mut c, mut output, until) != Ok(()) {
+        return Error("output follows a partial frame")
+    }
+    if !yamux.uncertain(c, sent) || yamux.uncertain(c, queued) {
+        return Error("only the started write is uncertain")
+    }
+    if yamux.release(mut c, sent) != Ok(()) || yamux.release(mut c, queued) != Ok(()) {
+        return Error("a lost connection keeps a slot")
+    }
+    if yamux.active(c) != 0 {
+        return Error("a slot was kept")
+    }
+    Ok(())
+}
+
+fn cut_write(take input: std.prop.Case[Cut, ()]) -> Result[(), String] waits {
+    let tasks = input.tasks
+    let cut = input.value
+    let (take initial, clock) = std.sim.world.new(input.world_seed, 0, 0)
+    let mut world = take initial
+    let plan = std.sim.world.detach(mut world)
+    let mut ticker = task.spawn(tasks, bytes 65536, take world, tick)
+    let (network, take port) = provide.net(bytes 4096)
+    let mut service = task.spawn(
+        tasks,
+        bytes 4194304,
+        Link(port: take port, network, tasks, clock, plan: take plan, fragment: cut.fragment),
+        serve,
+    )
+    let until: Until = At(clock, 1000000000)
+    let (take listen, addr) = result.unwrap(host.listen(network, std.net.localhost(0), 1))
+    let mut listener = take listen
+    let socket = result.unwrap(host.connect(network, addr, until))
+    let (take remote, from) = result.unwrap(host.accept(mut listener, until))
+    let (take unused, take output) = net.split(take socket)
+    let mut writer = task.spawn(
+        tasks,
+        bytes 2097152,
+        Writer(output: take output, until),
+        interrupted,
+    )
+    let mut c = result.unwrap(yamux.new(false, result.unwrap(yamux.reservation(2)), 2))
+    let (take br, take bw) = net.split(take remote)
+    let mut input_half = take br
+    let mut data: Bytes = list.with_capacity(yamux.QUANTUM)
+    while list.len(data) < cut.taken {
+        let room = std.order.min(cut.taken - list.len(data), 512)
+        let got = result.unwrap(host.recv_bounded(mut input_half, mut data, room, until))
+        assert(got > 0)
+    }
+    result.unwrap(yamux.feed(mut c, data))
+    match cut.fault {
+        Deadline => (),
+        Abort => result.unwrap(std.sim.net.abort(network, from, addr)),
+        Cancel => task.cancel(mut writer),
+        Close => {
+            drop(take input_half)
+            drop(take bw)
+        },
+    }
+    let outcome = match task.join(take writer) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Error(take why)) => Error(take why),
+        Error(_) => Error("the writer failed"),
+    }
+    let ended = yamux.disconnect(mut c)
+    task.cancel(mut ticker)
+    task.cancel(mut service)
+    let _ = task.join(take service)
+    let _ = task.join(take ticker)
+    outcome?
+    if ended != Error(Truncated) {
+        return Error("a partial frame passed as a clean end")
+    }
+    for id in [1u32, 3u32] {
+        let _ = yamux.release(mut c, id)
+    }
+    if yamux.active(c) != 0 {
+        return Error("the reader keeps a slot")
+    }
+    Ok(())
+}
+
+@test
+fn a_waiting_write_ends_with_its_connection(tasks: Tasks) -> Result[(), ()] waits {
+    let mut c = std.prop.config()
+    c.cases = 40
+    c.case_bytes = 12582912
+    std.prop.check_tasks(
+        tasks,
+        (),
+        c,
+        std.prop.map(
+            std.prop.triple(
+                std.prop.u64_in(0, 3),
+                std.prop.u64_in(25, yamux.QUANTUM - 1024),
+                std.prop.u64_in(1, 200),
+            ),
+            fn(t: (u64, u64, u64)) -> Cut {
+                let (fault, taken, fragment) = t
+                Cut(
+                    fault: match fault {
+                        0 => Deadline,
+                        1 => Abort,
+                        2 => Cancel,
+                        _ => Close,
+                    },
+                    taken: taken,
+                    fragment: fragment,
+                )
+            },
+        ),
+        cut_write,
+    )
 }
