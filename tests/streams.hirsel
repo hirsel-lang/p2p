@@ -413,3 +413,41 @@ fn fragmented_refusals() {
         assert(yamux.poll_output(mut c) == None)
     }
 }
+
+@test
+fn reading_one_stream_does_not_take_the_others_turn() {
+    let mut a = connection(true)
+    let mut b = connection(false)
+    let first = pair(mut a, mut b)
+    let second = pair(mut a, mut b)
+    let mut block: Bytes = []
+    list.fill(mut block, yamux.QUANTUM, 7)
+    for _ in 0u64 .. 8 {
+        assert(yamux.send(mut b, first, block) == Ok(yamux.QUANTUM))
+        transfer(mut b, mut a)
+    }
+    // Both streams always have data, and the first is read between any two data frames.
+    let mut sent = [0u64, 0u64]
+    for _ in 0u64 .. 8 {
+        for id in [first, second] {
+            match yamux.send(mut a, id, block) {
+                Ok(_) | Error(Blocked) => (),
+                Error(_) => assert(false),
+            }
+        }
+        assert(yamux.recv(mut a, first, yamux.QUANTUM) == Ok(clone(block)))
+        while let Some(frame) = yamux.poll_output(mut a) {
+            if frame[1] == 0 {
+                sent[
+                    if frame[7] == 1 {
+                        0
+                    } else {
+                        1
+                    }
+                ] += 1
+                break
+            }
+        }
+    }
+    assert(sent == [4u64, 4u64])
+}

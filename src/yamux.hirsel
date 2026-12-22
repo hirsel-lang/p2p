@@ -59,6 +59,7 @@ pub opaque type Connection {
     local_next: u64,
     remote_last: u32,
     turn: u64,
+    credited: u64,
     control: Deque[Header],
     header: Bytes,
     receiving: u32,
@@ -111,6 +112,7 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         },
         remote_last: 0,
         turn: 0,
+        credited: 0,
         control: deque.with_capacity(CONTROLS),
         header: list.with_capacity(12),
         receiving: 0,
@@ -355,12 +357,12 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
     }
     let count = active(c)
     for k in 0u64 .. count {
-        let i = (c.turn + k) % count
+        let i = (c.credited + k) % count
         let delta = c.streams[i].consumed
         if delta > 0 && !abandoned(c, i) && !c.streams[i].remote_fin && c.streams[i].reset == None {
             c.streams[i].consumed = 0
             c.streams[i].credit += delta
-            c.turn = i + 1
+            c.credited = i + 1
             return Some(packet(1, 0, c.streams[i].id, int.narrow(delta), []))
         }
     }
