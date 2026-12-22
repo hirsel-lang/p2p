@@ -10,8 +10,11 @@ const SECOND: u64 = 1000000000
 
 const MIB: u64 = 1048576
 
-/// Streams opened at once by us, and by Kubo.
-const MANY: u64 = 64
+/// Streams of ours that can be open before Kubo acknowledges one.
+const SLOTS: u64 = 72
+
+/// Streams opened at once by us, of which most wait for a place, and by Kubo.
+const MANY: u64 = 160
 
 const CALLS: u64 = 32
 
@@ -186,6 +189,13 @@ fn many(mut w: streams.World) -> Result[(), String] waits {
     for _ in 0u64 .. MANY {
         list.push(mut all, streams.bulk(mut w, 65536, false)?)
     }
+    if p2p.yamux.pending(w.l.c, false) != SLOTS {
+        return Error("\(p2p.yamux.pending(w.l.c, false)) opens have a place")
+    }
+    // Kubo never sees these IDs.
+    for i in [SLOTS + 8, MANY - 1] {
+        streams.abandon(mut w, all[i], 0)?
+    }
     finish(mut w, all)
 }
 
@@ -289,20 +299,19 @@ fn connect(
     we_dial: bool,
 ) -> Result[(link.Link, Option[Call]), String] waits {
     let until = after(k.clock, 20)
-    let slots = MANY + 8
-    let budget = p2p.yamux.reservation(slots) ?=> |e| link.why(e)
+    let budget = p2p.yamux.reservation(SLOTS) ?=> |e| link.why(e)
     // Enough past the streams' own for windows to grow.
     let budget = budget + 8 * MIB
     if we_dial {
         let s = host.connect(k.n, k.swarm, until)
             ?=> |e| "cannot reach the swarm address: \(link.net_why(e))"
-        return Ok((link.start(take s, true, me, slots, budget, until)?, None))
+        return Ok((link.start(take s, true, me, SLOTS, budget, until)?, None))
     }
     let (take l, at) = host.listen(k.n, std.net.localhost(0), 1) ?=> |_| "cannot listen"
     let mut listener = take l
     let c = call(k, "swarm/connect?arg=/ip4/127.0.0.1/tcp/\(at.port)/p2p/\(name)")?
     let (take s, _) = host.accept(mut listener, after(k.clock, 5)) ?=> |_| "Kubo did not dial"
-    Ok((link.start(take s, false, me, slots, budget, until)?, Some(take c)))
+    Ok((link.start(take s, false, me, SLOTS, budget, until)?, Some(take c)))
 }
 
 type Run {
@@ -342,7 +351,10 @@ fn session(k: Kubo, r: Random, out: Stdout, run: Run) -> Result[(), String] wait
         reset_ours(mut w) ?=> |e| "our reset: \(e)"
         said(out, run, "our reset with unread data")
         many(mut w) ?=> |e| "many streams: \(e)"
-        said(out, run, "\(MANY) streams opened at once by us")
+        said(
+            out,
+            run, "\(MANY) streams opened at once by us with \(SLOTS) places for them, two cancelled while waiting",
+        )
         opened_by_kubo(k, mut w, name) ?=> |e| "Kubo's streams: \(e)"
         said(
             out,

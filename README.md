@@ -77,7 +77,7 @@ These tests use public identity fixtures and plaintext streams. Noise coverage i
 
 ## Plaintext Yamux flow-control interop only
 
-`tools/kubo` runs the Yamux engine against a stock Kubo over loopback TCP, with us dialling or Kubo dialling. It covers bulk Ping streams beside small Identify requests and a stalled stream, resets with unread data, many streams opened at once by either side, closes from both sides and returned credit. `/plaintext/2.0.0` authenticates and encrypts nothing, so a pass says nothing about authenticated libp2p transport.
+`tools/kubo` runs the Yamux engine against a stock Kubo over loopback TCP, with us dialling or Kubo dialling. It covers bulk Ping streams beside small Identify requests and a stalled stream, resets with unread data, many streams opened at once by either side, opens that wait for a place or are cancelled while waiting, closes from both sides and returned credit. `/plaintext/2.0.0` authenticates and encrypts nothing, so a pass says nothing about authenticated libp2p transport.
 
 ```sh
 cd tools/kubo
@@ -86,7 +86,7 @@ hirsel build . --frozen -o kubo
 ./kubo 127.0.0.1:5001 127.0.0.1:4001 accept
 ```
 
-The addresses are Kubo's RPC and swarm listeners. Run both programs in a container with `--network none` and a throwaway repository: `ipfs init --profile test`, no bootstrap peers, `Routing.Type` `none`, `Swarm.ResourceMgr.Enabled` `false`, then `ipfs daemon --disable-transport-encryption`. Checked with `ipfs/kubo` v0.43.2, `sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b`.
+The addresses are Kubo's RPC and swarm listeners. Run both programs in a container with `--network none` and a throwaway repository: `ipfs init --profile test`, no bootstrap peers, `Routing.Type` `none`, `Swarm.ResourceMgr.Enabled` `false`, then `ipfs daemon --disable-transport-encryption`. Checked with `ipfs/kubo` v0.43.2, `sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b`. A session has 20 seconds and takes about 10, so an overloaded machine can fail it.
 
 ## Mixed traffic
 
