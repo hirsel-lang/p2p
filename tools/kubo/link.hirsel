@@ -1,0 +1,282 @@
+/// A throwaway identity. The plaintext handshake states it and proves nothing.
+pub type Identity {
+    key: Bytes,
+    id: Bytes,
+}
+
+/// One plaintext connection: its socket, the engine under test and frame counts kept beside it.
+pub type Link {
+    c: p2p.yamux.Connection,
+    came: mixed.tap.Tap,
+    went: mixed.tap.Tap,
+    peer: Bytes,
+    shared: SharedReceive,
+    noted: Receiver[u64],
+    input: Bytes,
+    out: Bytes,
+    at: u64,
+    full: bool,
+    drained: bool,
+    ended: bool,
+    until: Until,
+}
+
+const KEY: u64 = 1
+
+const ROOM: u64 = 65536
+
+const TAKES: u64 = 32
+
+type Raw {
+    r: ReadHalf,
+    w: WriteHalf,
+    left: Bytes,
+    until: Until,
+}
+
+pub fn identity(r: Random) -> Result[Identity, String] {
+    let mut public: Bytes = list.with_capacity(32)
+    let _ = secret.sign_key(Ed25519, r, "sign(ed25519)", mut public) ?=> |_| "no throwaway key"
+    let key = p2p.peer_id.PublicKey(kind: 1, data: take public)
+    Ok(Identity(
+        key: p2p.peer_id.encode(key) ?=> |_| "the throwaway key does not encode",
+        id: p2p.peer_id.derive(key) ?=> |_| "the throwaway key has no peer ID",
+    ))
+}
+
+pub fn why(e: p2p.yamux.Error) -> String {
+    match e {
+        Limit => "limit",
+        Blocked => "blocked",
+        Closed => "closed",
+        Protocol => "protocol error",
+        Truncated => "truncated",
+        Reset(code) => "stream reset with \(code)",
+        Uncertain => "uncertain",
+        Unknown => "unknown stream",
+        Transport => "transport",
+        Remote(code) => "the peer ended the session with \(code)",
+    }
+}
+
+fn write(mut h: Raw, data: Bytes) -> Result[(), String] waits {
+    std.net.send_all(mut h.w, data, b"", h.until) ?=> |_| "the handshake cannot send"
+    Ok(())
+}
+
+fn more(mut h: Raw) -> Result[(), String] waits {
+    list.reserve(mut h.left, 4096)
+    let n = host.recv_bounded(mut h.r, mut h.left, 4096, h.until)
+        ?=> |e| "the handshake cannot receive: \(net_why(e))"
+    if n == 0 {
+        return Error("the peer closed during the handshake")
+    }
+    Ok(())
+}
+
+fn consume(mut h: Raw, n: u64) {
+    h.left = clone(list.slice(h.left, n, list.len(h.left)))
+}
+
+fn choose(mut h: Raw, dialer: bool, protocol: String) -> Result[(), String] waits {
+    let mut out: Bytes = []
+    let mut s = p2p.multistream.start(dialer, [clone(protocol)], mut out)
+        ?=> |_| "cannot offer \(protocol)"
+    loop {
+        write(mut h, out)?
+        list.clear(mut out)
+        match p2p.multistream.status(s) {
+            Selected(_) => return Ok(()),
+            Unavailable => return Error("the peer refused \(protocol)"),
+            _ => (),
+        }
+        if list.is_empty(h.left) {
+            more(mut h)?
+        }
+        let mut at = 0u64
+        p2p.multistream.feed(mut s, h.left, mut at, mut out) ?=> |_| "bad negotiation"
+        consume(mut h, at)
+    }
+}
+
+fn part(raw: Bytes, tag: u8, mut at: u64) -> Result[Bytes, String] {
+    if at == list.len(raw) || raw[at] != tag {
+        return Error("bad plaintext exchange")
+    }
+    at += 1
+    let n = p2p.multiformats.read_varint(raw, mut at) ?=> |_| "bad plaintext exchange"
+    if n > list.len(raw) - at {
+        return Error("bad plaintext exchange")
+    }
+    let body = clone(list.slice(raw, at, at + n))
+    at += n
+    Ok(take body)
+}
+
+/// Swaps `/plaintext/2.0.0` identities and returns the peer's ID.
+fn exchange(mut h: Raw, me: Identity) -> Result[Bytes, String] waits {
+    let mut body: Bytes = [10]
+    bytebuf.append_uleb(mut body, list.len(me.id))
+    list.append(mut body, me.id)
+    list.push(mut body, 18)
+    bytebuf.append_uleb(mut body, list.len(me.key))
+    list.append(mut body, me.key)
+    let mut frame: Bytes = []
+    bytebuf.append_uleb(mut frame, list.len(body))
+    list.append(mut frame, body)
+    write(mut h, frame)?
+    let mut input = p2p.wire.reader(Identify)
+    loop {
+        let mut at = 0u64
+        let got = p2p.wire.feed(mut input, h.left, mut at) ?=> |_| "bad plaintext exchange"
+        consume(mut h, at)
+        if let Some(raw) = got {
+            let mut end = 0u64
+            let id = part(raw, 10, mut end)?
+            let key = part(raw, 18, mut end)?
+            if end != list.len(raw) || !p2p.peer_id.verify(id, key) {
+                return Error("the peer's ID and key differ")
+            }
+            return Ok(take id)
+        }
+        more(mut h)?
+    }
+}
+
+/// Negotiates plaintext and Yamux over `s` and starts the engine.
+pub fn start(
+    take s: Socket,
+    dialer: bool,
+    me: Identity,
+    slots: u64,
+    until: Until,
+) -> Result[Link, String] waits {
+    let (take r, take w) = net.split(take s)
+    let mut h = Raw(r: take r, w: take w, left: [], until)
+    choose(mut h, dialer, "/plaintext/2.0.0")?
+    let peer = exchange(mut h, me)?
+    choose(mut h, dialer, p2p.yamux.PROTOCOL)?
+    let Raw(r: take reader, w: take writer, left: take left, until: _) = take h
+    let budget = p2p.yamux.reservation(slots) ?=> |e| why(e)
+    let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let Ok(take opened) = host.shared_receive(notes, KEY) else {
+        return Error("no shared receive")
+    }
+    let mut shared = take opened
+    host.shared_add(mut shared, take reader, KEY) ?=> |_| "cannot add the reader"
+    host.shared_add_writer(mut shared, take writer, KEY) ?=> |_| "cannot add the writer"
+    let mut l = Link(
+        c: p2p.yamux.new(dialer, budget, slots) ?=> |e| why(e),
+        came: mixed.tap.new(),
+        went: mixed.tap.new(),
+        peer: take peer,
+        shared: take shared,
+        noted: noted,
+        input: list.with_capacity(ROOM),
+        out: [],
+        at: 0,
+        full: false,
+        drained: false,
+        ended: false,
+        until,
+    )
+    arrive(mut l, left)?
+    Ok(take l)
+}
+
+fn arrive(mut l: Link, data: Bytes) -> Result[(), String] {
+    mixed.tap.pass(mut l.came, data)
+    p2p.yamux.feed(mut l.c, data) ?=> |e| "the engine refused the peer: \(why(e))"
+    Ok(())
+}
+
+/// Moves what the socket and the engine have now. Waits for the peer if told to and nothing moved.
+pub fn turn(mut l: Link, wait: bool) -> Result[(), String] waits {
+    let mut moved = false
+    for _ in 0u64 .. TAKES {
+        let mut input = replace(mut l.input, [])
+        list.clear(mut input)
+        let took = host.shared_take(mut l.shared, mut input)
+        match took {
+            Ok((_, 0)) => {
+                l.ended = true
+                return Ok(())
+            },
+            Ok(_) => {
+                moved = true
+                arrive(mut l, input)?
+            },
+            Error(TimedOut) => {
+                l.input = take input
+                break
+            },
+            Error(e) => return Error("receive failed: \(net_why(e))"),
+        }
+        l.input = take input
+    }
+    loop {
+        match host.shared_writable(mut l.shared) {
+            Ok(_) => {
+                l.full = false
+            },
+            Error(TimedOut) => break,
+            Error(e) => return Error("send failed: \(net_why(e))"),
+        }
+    }
+    while !l.full {
+        if l.at == list.len(l.out) {
+            l.at = 0
+            match p2p.yamux.poll_output(mut l.c) {
+                Some(take frame) => {
+                    mixed.tap.pass(mut l.went, frame)
+                    l.out = take frame
+                },
+                None => {
+                    l.out = []
+                    l.drained = true
+                    break
+                },
+            }
+        }
+        match host.shared_send(mut l.shared, KEY, list.slice(l.out, l.at, list.len(l.out)), b"") {
+            Ok(n) => {
+                l.at += n
+                moved = true
+            },
+            Error(TimedOut) => {
+                l.full = true
+            },
+            Error(e) => return Error("send failed: \(net_why(e))"),
+        }
+    }
+    if wait && !moved {
+        match channel.receive_until(l.noted, l.until) {
+            Ok(_) => (),
+            Error(Empty) => return Error("nothing more arrived before the deadline"),
+            Error(_) => return Error("the note channel closed"),
+        }
+    }
+    Ok(())
+}
+
+/// Credit the peer still holds for `id`, from the frames that passed.
+pub fn theirs(l: Link, id: u32) -> u64 {
+    p2p.yamux.WINDOW + mixed.tap.flow(l.went, id).credit - mixed.tap.flow(l.came, id).data
+}
+
+/// Credit this side still holds for `id`, from the frames that passed.
+pub fn ours(l: Link, id: u32) -> u64 {
+    p2p.yamux.WINDOW + mixed.tap.flow(l.came, id).credit - mixed.tap.flow(l.went, id).data
+}
+
+pub fn net_why(e: NetError) -> String {
+    match e {
+        Refused => "refused",
+        Reset => "reset",
+        TimedOut => "timed out",
+        Aborted => "aborted",
+        Denied => "denied",
+        Other(n) => "error \(n)",
+        _ => "network error",
+    }
+}

@@ -15,6 +15,13 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/p2p@1", "std@1"],
         )),
+        ("local/kubo@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tools/kubo",
+            ),
+            edges: ["hirsel.ai/p2p@1", "local/mixed@1", "std@1"],
+        )),
         ("local/mixed@1", LockRow(
             kind: Member(
                 version: "1.0.0",

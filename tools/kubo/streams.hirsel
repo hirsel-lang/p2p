@@ -1,0 +1,469 @@
+/// A stream we open: `total` bytes of ping blocks out, and the same bytes back.
+pub type Bulk {
+    id: u32,
+    select: p2p.multistream.Session,
+    head: Bytes,
+    chosen: bool,
+    seed: u64,
+    total: u64,
+    sent: u64,
+    got: u64,
+    hold: bool,
+    finish: bool,
+    closed: bool,
+    done: bool,
+}
+
+/// A stream we open for one Identify reply, which the peer closes first.
+pub type Ask {
+    id: u32,
+    select: p2p.multistream.Session,
+    head: Bytes,
+    chosen: bool,
+    input: p2p.wire.Reader,
+    agent: String,
+    closed: bool,
+    done: bool,
+}
+
+pub type End: key = Open | Finished | Reset(u32)
+
+/// A stream the peer opened for Ping or Identify.
+pub type Serve {
+    id: u32,
+    select: p2p.multistream.Session,
+    protocol: String,
+    echo: p2p.ping.Echo,
+    reply: Bytes,
+    read: u64,
+    echoed: u64,
+    hold: bool,
+    closing: bool,
+    closed: bool,
+    unread: u64,
+    end: End,
+}
+
+pub type World {
+    l: link.Link,
+    me: link.Identity,
+    bulks: List[Bulk],
+    asks: List[Ask],
+    serves: List[Serve],
+    hold_served: bool,
+    seeds: u64,
+}
+
+const PIECE: u64 = 16384
+
+/// Eight bytes that depend on the stream and the offset, so that lost, repeated, reordered and
+/// crossed bytes all differ from what belongs there.
+fn word(seed: u64, n: u64) -> u64 {
+    let x = int.wrapping_mul(int.wrapping_add(n, seed << 40), 0x9e3779b97f4a7c15)
+    x ^ (x >> 29)
+}
+
+fn pattern(seed: u64, from: u64, n: u64) -> Bytes {
+    let mut raw: Bytes = list.with_capacity(n + 16)
+    let mut i = from / 8
+    while i * 8 < from + n {
+        list.put_word_be(mut raw, word(seed, i))
+        i += 1
+    }
+    let start = from % 8
+    clone(list.slice(raw, start, start + n))
+}
+
+pub fn world(take l: link.Link, take me: link.Identity) -> World {
+    World(l: take l, me: take me, bulks: [], asks: [], serves: [], hold_served: false, seeds: 0)
+}
+
+fn open(mut l: link.Link) -> Result[u32, String] {
+    let id = p2p.yamux.open_stream(mut l.c) ?=> |e| "cannot open: \(link.why(e))"
+    mixed.tap.track(mut l.came, id)
+    Ok(id)
+}
+
+pub fn bulk(mut w: World, total: u64, hold: bool) -> Result[u64, String] {
+    let id = open(mut w.l)?
+    let mut head: Bytes = []
+    let select = p2p.multistream.start(true, [p2p.ping.PROTOCOL], mut head)
+        ?=> |_| "cannot offer ping"
+    w.seeds += 1
+    list.push(
+        mut w.bulks,
+        Bulk(
+            id,
+            select: take select,
+            head: take head,
+            chosen: false,
+            seed: w.seeds,
+            total,
+            sent: 0,
+            got: 0,
+            hold,
+            finish: false,
+            closed: false,
+            done: false,
+        ),
+    )
+    Ok(list.len(w.bulks) - 1)
+}
+
+pub fn ask(mut w: World) -> Result[u64, String] {
+    let id = open(mut w.l)?
+    let mut head: Bytes = []
+    let select = p2p.multistream.start(true, [p2p.identify.PROTOCOL], mut head)
+        ?=> |_| "cannot offer identify"
+    list.push(
+        mut w.asks,
+        Ask(
+            id,
+            select: take select,
+            head: take head,
+            chosen: false,
+            input: p2p.wire.reader(Identify),
+            agent: "",
+            closed: false,
+            done: false,
+        ),
+    )
+    Ok(list.len(w.asks) - 1)
+}
+
+fn offer(mut l: link.Link, id: u32, data: Bytes) -> Result[u64, String] {
+    match p2p.yamux.send(mut l.c, id, data) {
+        Ok(n) => Ok(n),
+        Error(Blocked) => Ok(0),
+        Error(e) => Error("stream \(id) cannot send: \(link.why(e))"),
+    }
+}
+
+fn push(mut l: link.Link, id: u32, mut data: Bytes) -> Result[bool, String] {
+    if list.is_empty(data) {
+        return Ok(false)
+    }
+    let n = offer(mut l, id, data)?
+    data = clone(list.slice(data, n, list.len(data)))
+    Ok(n > 0)
+}
+
+type Got = Nothing | End | Some(Bytes)
+
+/// Negotiation is read one byte at a time, so a held stream leaves all that follows unread.
+fn pull(mut l: link.Link, id: u32, chosen: bool) -> Result[Got, String] {
+    let max: u64 = if chosen {
+        65536
+    } else {
+        1
+    }
+    match p2p.yamux.recv(mut l.c, id, max) {
+        Ok(take data) => {
+            if list.is_empty(data) {
+                return Ok(End)
+            }
+            l.drained = false
+            Ok(Some(take data))
+        },
+        Error(Blocked) => Ok(Nothing),
+        Error(e) => Error("stream \(id) cannot receive: \(link.why(e))"),
+    }
+}
+
+fn negotiate(
+    mut s: p2p.multistream.Session,
+    data: Bytes,
+    mut out: Bytes,
+) -> Result[Option[String], String] {
+    let mut at = 0u64
+    p2p.multistream.feed(mut s, data, mut at, mut out) ?=> |_| "bad stream negotiation"
+    match p2p.multistream.status(s) {
+        Selected(take p) => Ok(Some(take p)),
+        Unavailable => Error("the peer refused the stream's protocol"),
+        _ => Ok(None),
+    }
+}
+
+fn settled(l: link.Link, id: u32) -> Result[(), String] {
+    let held = link.theirs(l, id)
+    if held + p2p.yamux.QUANTUM <= p2p.yamux.WINDOW || held > p2p.yamux.WINDOW {
+        return Error("stream \(id): the peer has \(held) bytes of credit after we read everything")
+    }
+    let back = link.ours(l, id)
+    if back * 2 <= p2p.yamux.WINDOW {
+        return Error("stream \(id): only \(back) bytes of credit came back")
+    }
+    Ok(())
+}
+
+fn released(mut l: link.Link, id: u32) -> Result[bool, String] {
+    match p2p.yamux.release(mut l.c, id) {
+        Ok(()) => {
+            mixed.tap.forget(mut l.came, id)
+            mixed.tap.forget(mut l.went, id)
+            Ok(true)
+        },
+        Error(Blocked) => Ok(false),
+        Error(e) => Error("stream \(id) cannot be released: \(link.why(e))"),
+    }
+}
+
+pub fn quiet(b: Bulk) -> bool {
+    b.sent == b.total && b.got == b.total
+}
+
+fn step_bulk(mut l: link.Link, mut b: Bulk) -> Result[bool, String] {
+    if b.done {
+        return Ok(false)
+    }
+    let mut moved = push(mut l, b.id, mut b.head)?
+    if list.is_empty(b.head) && b.sent < b.total {
+        let n = offer(mut l, b.id, pattern(b.seed, b.sent, std.order.min(PIECE, b.total - b.sent)))?
+        b.sent += n
+        moved = moved || n > 0
+    }
+    while !(b.hold && b.chosen) {
+        match pull(mut l, b.id, b.chosen)? {
+            Nothing => break,
+            End => {
+                if !b.closed {
+                    return Error("the peer closed ping stream \(b.id) after \(b.got) bytes")
+                }
+                b.done = released(mut l, b.id)?
+                return Ok(moved || b.done)
+            },
+            Some(take data) => {
+                moved = true
+                if !b.chosen {
+                    b.chosen = negotiate(mut b.select, data, mut b.head)? != None
+                    continue
+                }
+                let n = list.len(data)
+                if b.got + n > b.sent || data != pattern(b.seed, b.got, n) {
+                    return Error("stream \(b.id) returned wrong bytes after \(b.got)")
+                }
+                b.got += n
+            },
+        }
+    }
+    if quiet(b) && b.finish && !b.closed && l.drained {
+        settled(l, b.id)?
+        p2p.yamux.close(mut l.c, b.id) ?=> |e| "cannot close: \(link.why(e))"
+        b.closed = true
+        moved = true
+    }
+    Ok(moved)
+}
+
+fn step_ask(mut l: link.Link, mut a: Ask) -> Result[bool, String] {
+    if a.done {
+        return Ok(false)
+    }
+    let mut moved = push(mut l, a.id, mut a.head)?
+    loop {
+        match pull(mut l, a.id, a.chosen)? {
+            Nothing => break,
+            End => {
+                if string.is_empty(a.agent) {
+                    return Error("an identify stream ended without a message")
+                }
+                p2p.wire.finish(a.input) ?=> |_| "an identify message was cut short"
+                if !a.closed {
+                    p2p.yamux.close(mut l.c, a.id) ?=> |e| "cannot close: \(link.why(e))"
+                    a.closed = true
+                    return Ok(true)
+                }
+                a.done = released(mut l, a.id)?
+                return Ok(moved || a.done)
+            },
+            Some(take data) => {
+                moved = true
+                if !a.chosen {
+                    a.chosen = negotiate(mut a.select, data, mut a.head)? != None
+                    continue
+                }
+                let mut at = 0u64
+                while let Some(
+                    raw,
+                ) = p2p.wire.feed(mut a.input, data, mut at) ?=> |_| "bad identify frame" {
+                    let m = p2p.identify.decode(raw, l.peer) ?=> |_| "bad identify message"
+                    if !string.is_empty(m.agent_version) {
+                        a.agent = clone(m.agent_version)
+                    }
+                }
+            },
+        }
+    }
+    Ok(moved)
+}
+
+fn about(me: link.Identity) -> Result[Bytes, String] {
+    let mut m = p2p.identify.empty()
+    m.public_key = clone(me.key)
+    // `ipfs ping` opens no stream to a peer without a known address, even one it is connected to.
+    m.listen_addrs = [[4, 127, 0, 0, 1, 6, 0, 9]]
+    m.protocols = [p2p.ping.PROTOCOL, p2p.identify.PROTOCOL]
+    m.protocol_version = "ipfs/0.1.0"
+    m.agent_version = "yamux-interop"
+    Ok(p2p.identify.frame(m) ?=> |_| "cannot describe this peer")
+}
+
+fn adopt(mut w: World) -> Result[bool, String] {
+    let mut moved = false
+    loop {
+        match p2p.yamux.accept_stream(mut w.l.c) {
+            Ok(id) => {
+                mixed.tap.track(mut w.l.went, id)
+                let mut reply: Bytes = []
+                let select = p2p.multistream.start(
+                    false,
+                    [p2p.ping.PROTOCOL, p2p.identify.PROTOCOL],
+                    mut reply,
+                )
+                    ?=> |_| "cannot listen"
+                list.push(
+                    mut w.serves,
+                    Serve(
+                        id,
+                        select: take select,
+                        protocol: "",
+                        echo: p2p.ping.listener(),
+                        reply: take reply,
+                        read: 0,
+                        echoed: 0,
+                        hold: w.hold_served,
+                        closing: false,
+                        closed: false,
+                        unread: 0,
+                        end: Open,
+                    ),
+                )
+                moved = true
+            },
+            Error(Blocked) => return Ok(moved),
+            Error(e) => return Error("cannot accept: \(link.why(e))"),
+        }
+    }
+}
+
+fn step_serve(mut l: link.Link, me: link.Identity, mut s: Serve) -> Result[bool, String] {
+    if s.end != Open {
+        return Ok(false)
+    }
+    let mut moved = false
+    let chosen = !string.is_empty(s.protocol)
+    if !(s.hold && chosen) {
+        loop {
+            let max: u64 = if string.is_empty(s.protocol) {
+                1
+            } else {
+                65536
+            }
+            match p2p.yamux.recv(mut l.c, s.id, max) {
+                Error(Blocked) => break,
+                Error(Reset(code)) => return ended(mut l, mut s, code),
+                Error(e) => return Error("served stream \(s.id): \(link.why(e))"),
+                Ok(take data) => {
+                    if list.is_empty(data) {
+                        s.closing = true
+                        break
+                    }
+                    moved = true
+                    l.drained = false
+                    s.read += list.len(data)
+                    if s.protocol == p2p.ping.PROTOCOL {
+                        let before = list.len(s.reply)
+                        p2p.ping.feed(mut s.echo, data, mut s.reply) ?=> |_| "bad ping"
+                        s.echoed += (list.len(s.reply) - before) / 32
+                    } else if s.protocol == p2p.identify.PROTOCOL {
+                        return Error("the peer sent data on an identify stream")
+                    } else if let Some(take p) = negotiate(mut s.select, data, mut s.reply)? {
+                        if p == p2p.identify.PROTOCOL {
+                            list.append(mut s.reply, about(me)?)
+                            s.closing = true
+                        }
+                        s.protocol = take p
+                        if s.hold && s.protocol == p2p.ping.PROTOCOL {
+                            break
+                        }
+                    }
+                },
+            }
+        }
+    } else {
+        // An empty send reports the reset without reading.
+        if let Error(Reset(code)) = p2p.yamux.send(mut l.c, s.id, b"") {
+            return ended(mut l, mut s, code)
+        }
+        s.unread = mixed.tap.flow(l.came, s.id).data - s.read
+    }
+    match p2p.yamux.send(mut l.c, s.id, s.reply) {
+        Ok(n) => {
+            if n > 0 {
+                s.reply = clone(list.slice(s.reply, n, list.len(s.reply)))
+                moved = true
+            }
+        },
+        Error(Blocked) | Error(Closed) => (),
+        Error(Reset(code)) => return ended(mut l, mut s, code),
+        Error(e) => return Error("served stream \(s.id): \(link.why(e))"),
+    }
+    if s.closing && !s.closed && list.is_empty(s.reply) {
+        p2p.yamux.close(mut l.c, s.id) ?=> |e| "cannot close: \(link.why(e))"
+        s.closed = true
+        moved = true
+    }
+    if s.closed && released(mut l, s.id)? {
+        s.end = Finished
+        moved = true
+    }
+    Ok(moved)
+}
+
+fn ended(mut l: link.Link, mut s: Serve, code: u32) -> Result[bool, String] {
+    if !released(mut l, s.id)? {
+        return Error("a reset stream cannot be released")
+    }
+    s.end = Reset(code)
+    Ok(true)
+}
+
+/// Abandons a bulk stream with whatever it has not read.
+pub fn abandon(mut w: World, i: u64, code: u32) -> Result[(), String] {
+    let id = w.bulks[i].id
+    p2p.yamux.reset(mut w.l.c, id, code) ?=> |e| "cannot reset: \(link.why(e))"
+    mixed.tap.forget(mut w.l.came, id)
+    mixed.tap.forget(mut w.l.went, id)
+    w.bulks[i].done = true
+    Ok(())
+}
+
+/// Lets every stream act once, then moves bytes.
+pub fn step(mut w: World) -> Result[(), String] waits {
+    let mut moved = adopt(mut w)?
+    for i in 0u64 .. list.len(w.bulks) {
+        moved = step_bulk(mut w.l, mut w.bulks[i])? || moved
+    }
+    for i in 0u64 .. list.len(w.asks) {
+        moved = step_ask(mut w.l, mut w.asks[i])? || moved
+    }
+    for i in 0u64 .. list.len(w.serves) {
+        moved = step_serve(mut w.l, w.me, mut w.serves[i])? || moved
+    }
+    link.turn(mut w.l, !moved)?
+    if w.l.ended {
+        return Error("the peer closed the connection")
+    }
+    Ok(())
+}
+
+/// True once a held stream can move no byte either way: the peer has spent every byte of credit we
+/// gave it, and we have spent every byte it gave us.
+pub fn stuck(w: World, i: u64) -> bool {
+    let b = w.bulks[i]
+    b.chosen
+        && b.sent < b.total
+        && w.l.drained
+        && link.theirs(w.l, b.id) == 0
+        && link.ours(w.l, b.id) == 0
+}

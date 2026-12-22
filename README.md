@@ -40,9 +40,9 @@ One owner calls `yamux.new(client, budget, pending_max)`. Allocate the budget fr
 
 ### Runtime and compiler requirements for live XX
 
-Live XX stops before the first agreement. The missing operations must keep every private value opaque on all backends.
+Live XX stops at the first key derivation. The missing operations must keep every private value opaque on all backends.
 
-1. **Reusable X25519 agreement (Decision 7).** Generate a fresh move-only ordinary key and expose only its public half. Borrow the same ephemeral for `ee` then `es` on the initiator, or `ee` then `se` on the responder. Each call returns an independent protected KDF input. Existing consuming `KeyShare` can cover a fresh per-session static for the other agreement. `ss` would require static-to-static agreement in other patterns. XX has no `ss` token. Require validated peer input, ordinary-only authority, lifetime and charge tracking through in-flight calls, and drop on last use, failure, cancellation or deadline.
+1. **Reusable X25519 agreement.** Available: `secret.agreement_key` makes a fresh key and exposes only its public half, and `secret.agree_with` borrows it for each DH token.
 2. **Protected [MixKey](https://noiseprotocol.org/noise.html#the-symmetricstate-object).** Support HKDF-SHA256 with a public initial then protected chaining key as salt, protected DH input and empty info. Return two dependent 32-byte outputs from one expansion. The first is the next protected chaining key. The second is a protected ChaCha20-Poly1305 key with the appropriate seal or open permission. The current public-salt, single-output HKDF cannot do this.
 3. **Protected Split.** Support the same expansion with final protected chaining key and zero-length input. Return separate initiator-to-responder and responder-to-initiator keys in that order, with opposite seal/open permissions on the two peers. Reset each cipher counter at key installation. No DH, secret schedule, transport encryption or application release is implemented here.
 
@@ -69,6 +69,19 @@ Only the endpoint receives a loopback Net grant. Each case opens a fresh TCP con
 The Python peer encodes public wire formats independently. Both roles exercise multistream listing and fallback, split Ping and Identify, and [Yamux](https://github.com/hashicorp/yamux/blob/master/spec.md) stream and connection control. The endpoint forces one-byte reads for small frames and combines selection with the first five payload bytes in a single feed where applicable. This keeps the split and over-read checks independent of TCP packet boundaries. The Identify receiver returns its re-encoding on stdout so that the protocol stays one-way.
 
 These tests use public identity fixtures and plaintext streams. Noise coverage is limited to the two-byte length boundary. The checks establish neither authenticated transport nor compatibility with a deployed peer.
+
+## Plaintext Yamux flow-control interop only
+
+`tools/kubo` runs the Yamux engine against a stock Kubo over loopback TCP, with us dialling or Kubo dialling. It covers bulk Ping streams beside small Identify requests and a stalled stream, resets with unread data, many streams opened at once by either side, closes from both sides and returned credit. `/plaintext/2.0.0` authenticates and encrypts nothing, so a pass says nothing about authenticated libp2p transport.
+
+```sh
+cd tools/kubo
+hirsel build . --frozen -o kubo
+./kubo 127.0.0.1:5001 127.0.0.1:4001 dial
+./kubo 127.0.0.1:5001 127.0.0.1:4001 accept
+```
+
+The addresses are Kubo's RPC and swarm listeners. Run both programs in a container with `--network none` and a throwaway repository: `ipfs init --profile test`, no bootstrap peers, `Routing.Type` `none`, `Swarm.ResourceMgr.Enabled` `false`, then `ipfs daemon --disable-transport-encryption`. Checked with `ipfs/kubo` v0.43.2, `sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b`.
 
 ## Mixed traffic
 

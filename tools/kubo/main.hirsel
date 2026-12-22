@@ -1,0 +1,408 @@
+// Plaintext Yamux flow-control interop only. Runs the engine against a stock Kubo on loopback.
+//
+// kubo API SWARM dial|accept
+//   API    Kubo's RPC address, such as 127.0.0.1:5001
+//   SWARM  Kubo's TCP listener, such as 127.0.0.1:4001
+//   dial   We dial Kubo; `accept` has Kubo dial us.
+const LABEL: String = "plaintext Yamux flow-control interop only"
+
+const SECOND: u64 = 1000000000
+
+const MIB: u64 = 1048576
+
+/// Streams opened at once by us, and by Kubo.
+const MANY: u64 = 64
+
+const CALLS: u64 = 32
+
+/// Bytes a Go stream spends on negotiating Ping before its first block.
+const PING_HEAD: u64 = 38
+
+type Kubo {
+    n: Net,
+    clock: Clock,
+    api: Addr,
+    swarm: Addr,
+    id: Bytes,
+    agent: String,
+}
+
+type Call {
+    r: ReadHalf,
+    w: WriteHalf,
+}
+
+fn after(clock: Clock, seconds: u64) -> Until {
+    At(clock, host.mono_ns(clock) + seconds * SECOND)
+}
+
+/// Starts an RPC. Kubo works on it while the caller serves the connection it uses.
+fn call(k: Kubo, path: String) -> Result[Call, String] waits {
+    let until = after(k.clock, 5)
+    let s = host.connect(k.n, k.api, until)
+        ?=> |e| "cannot reach the RPC address: \(link.net_why(e))"
+    let (take r, take w) = net.split(take s)
+    let mut c = Call(r: take r, w: take w)
+    let text = "POST /api/v0/\(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    std.net.send_all(mut c.w, string.as_bytes(text), b"", until) ?=> |_| "cannot send an RPC"
+    Ok(take c)
+}
+
+fn answer(k: Kubo, take c: Call) -> Result[String, String] waits {
+    let mut c = take c
+    let mut raw: Bytes = []
+    let until = after(k.clock, 10)
+    loop {
+        list.reserve(mut raw, 65536)
+        let n = host.recv_bounded(mut c.r, mut raw, 65536, until)
+            ?=> |e| "an RPC did not answer: \(link.net_why(e))"
+        if n == 0 {
+            break
+        }
+    }
+    let text = string.from_utf8(take raw) ?=> |_| "an RPC answered with bytes"
+    if !string.starts_with(text, "HTTP/1.1 200") {
+        return Error("an RPC failed: \(text)")
+    }
+    Ok(take text)
+}
+
+fn count(text: String, what: String) -> u64 {
+    let mut n = 0u64
+    let mut at = 0u64
+    while let Some(i) = string.find(text, at, what) {
+        n += 1
+        at = i + string.byte_len(what)
+    }
+    n
+}
+
+fn value(text: String, name: String) -> Result[String, String] {
+    let mark = "\"\(name)\":\""
+    let Some(i) = string.find(text, 0, mark) else {
+        return Error("the RPC answer has no \(name)")
+    }
+    let start = i + string.byte_len(mark)
+    let Some(end) = string.find(text, start, "\"") else {
+        return Error("the RPC answer has no \(name)")
+    }
+    Ok(string.from(string.slice(text, start, end)))
+}
+
+fn wait_quiet(mut w: streams.World, bulks: List[u64]) -> Result[(), String] waits {
+    loop {
+        let mut all = true
+        for i in bulks {
+            all = all && streams.quiet(w.bulks[i])
+        }
+        if all {
+            return Ok(())
+        }
+        streams.step(mut w)?
+    }
+}
+
+/// Half-closes finished streams, after checking that both sides' credit came back.
+fn finish(mut w: streams.World, bulks: List[u64]) -> Result[(), String] waits {
+    for i in bulks {
+        w.bulks[i].finish = true
+    }
+    loop {
+        let mut all = true
+        for i in bulks {
+            all = all && w.bulks[i].done
+        }
+        if all {
+            return Ok(())
+        }
+        streams.step(mut w)?
+    }
+}
+
+fn wait_stuck(mut w: streams.World, i: u64) -> Result[(), String] waits {
+    while !streams.stuck(w, i) {
+        streams.step(mut w)?
+    }
+    Ok(())
+}
+
+fn session_ping(mut w: streams.World) -> Result[(), String] waits {
+    p2p.yamux.ping(mut w.l.c, 0xfedcba98) ?=> |e| link.why(e)
+    loop {
+        if let Some(v) = p2p.yamux.take_pong(mut w.l.c) {
+            return if v == 0xfedcba98 {
+                Ok(())
+            } else {
+                Error("the pong has another value")
+            }
+        }
+        streams.step(mut w)?
+    }
+}
+
+fn identified(w: streams.World) -> bool {
+    for i in 0u64 .. list.len(w.serves) {
+        if w.serves[i].protocol == p2p.identify.PROTOCOL && w.serves[i].end == Finished {
+            return true
+        }
+    }
+    false
+}
+
+fn stall(mut w: streams.World) -> Result[(), String] waits {
+    let held = streams.bulk(mut w, 2 * MIB, true)?
+    wait_stuck(mut w, held)?
+    let sent = w.bulks[held].sent
+    let a = streams.bulk(mut w, 4 * MIB, false)?
+    let b = streams.bulk(mut w, 4 * MIB, false)?
+    for _ in 0u64 .. 20 {
+        let i = streams.ask(mut w)?
+        while !w.asks[i].done {
+            streams.step(mut w)?
+        }
+    }
+    wait_quiet(mut w, [a, b])?
+    if !streams.stuck(w, held) || w.bulks[held].sent != sent || w.bulks[held].got != 0 {
+        return Error("the stalled stream moved")
+    }
+    w.bulks[held].hold = false
+    finish(mut w, [held, a, b])
+}
+
+fn reset_ours(mut w: streams.World) -> Result[(), String] waits {
+    let held = streams.bulk(mut w, 2 * MIB, true)?
+    wait_stuck(mut w, held)?
+    let other = streams.bulk(mut w, 4 * MIB, false)?
+    while w.bulks[other].got < MIB {
+        streams.step(mut w)?
+    }
+    streams.abandon(mut w, held, 7)?
+    let fresh = streams.bulk(mut w, MIB, false)?
+    finish(mut w, [other, fresh])
+}
+
+fn many(mut w: streams.World) -> Result[(), String] waits {
+    let mut all: List[u64] = []
+    for _ in 0u64 .. MANY {
+        list.push(mut all, streams.bulk(mut w, 65536, false)?)
+    }
+    finish(mut w, all)
+}
+
+fn ended(w: streams.World, from: u64) -> u64 {
+    let mut n = 0u64
+    for i in from .. list.len(w.serves) {
+        if w.serves[i].protocol == p2p.ping.PROTOCOL && w.serves[i].end != Open {
+            n += 1
+        }
+    }
+    n
+}
+
+fn late(w: streams.World) -> u64 {
+    let mut n = 0u64
+    let mut top = 0u32
+    for i in 0u64 .. list.len(w.serves) {
+        if w.serves[i].id < top {
+            n += 1
+        }
+        top = std.order.max(top, w.serves[i].id)
+    }
+    n
+}
+
+/// Kubo opens many streams at once beside bulk traffic and checks our echoes itself.
+fn opened_by_kubo(k: Kubo, mut w: streams.World, me: String) -> Result[(), String] waits {
+    let from = list.len(w.serves)
+    let bulk = streams.bulk(mut w, 4 * MIB, false)?
+    let mut calls: List[Call] = []
+    for _ in 0u64 .. CALLS {
+        list.push(mut calls, call(k, "ping?arg=\(me)&count=2")?)
+    }
+    finish(mut w, [bulk])?
+    while ended(w, from) < CALLS {
+        streams.step(mut w) ?=> |e| "\(ended(w, from)) of \(CALLS) ended: \(e)"
+    }
+    for i in from .. list.len(w.serves) {
+        let s = w.serves[i]
+        if s.protocol == p2p.ping.PROTOCOL && s.echoed < 2 {
+            return Error("a Kubo ping stream ended after \(s.echoed) blocks")
+        }
+    }
+    while let Some(take c) = list.pop(mut calls) {
+        let text = answer(k, take c)?
+        if count(text, "\"Success\":false") != 0 || count(text, "Average latency") != 1 {
+            return Error("Kubo reports a failed ping: \(text)")
+        }
+    }
+    Ok(())
+}
+
+/// We leave Kubo's ping block unread until Kubo gives up and resets the stream.
+fn reset_theirs(k: Kubo, mut w: streams.World, me: String) -> Result[(), String] waits {
+    let from = list.len(w.serves)
+    w.hold_served = true
+    let c = call(k, "ping?arg=\(me)&count=1&timeout=2s")?
+    while ended(w, from) == 0 {
+        streams.step(mut w)?
+    }
+    w.hold_served = false
+    drop(take c)
+    for i in from .. list.len(w.serves) {
+        let s = w.serves[i]
+        if s.protocol != p2p.ping.PROTOCOL {
+            continue
+        }
+        if s.end != Reset(0) || s.read != PING_HEAD || s.unread != 32 {
+            return Error("Kubo did not reset over its one unread block")
+        }
+    }
+    let fresh = streams.bulk(mut w, MIB, false)?
+    finish(mut w, [fresh])
+}
+
+fn leave(k: Kubo, mut w: streams.World, me: String, ours: bool) -> Result[(), String] waits {
+    // Kubo's own Identify and any stream it resets last still have to go.
+    while p2p.yamux.active(w.l.c) > 0 {
+        streams.step(mut w)?
+    }
+    let mut pending: Option[Call] = None
+    if ours {
+        p2p.yamux.go_away(mut w.l.c) ?=> |e| link.why(e)
+    } else {
+        pending = Some(call(k, "swarm/disconnect?arg=/p2p/\(me)")?)
+    }
+    while !w.l.ended {
+        link.turn(mut w.l, true)?
+    }
+    if let Some(take c) = replace(mut pending, None) {
+        let _ = answer(k, take c)?
+    }
+    p2p.yamux.disconnect(mut w.l.c) ?=> |e| "the engine ended \(link.why(e))"
+    Ok(())
+}
+
+fn connect(
+    k: Kubo,
+    me: link.Identity,
+    name: String,
+    we_dial: bool,
+) -> Result[(link.Link, Option[Call]), String] waits {
+    let until = after(k.clock, 20)
+    if we_dial {
+        let s = host.connect(k.n, k.swarm, until)
+            ?=> |e| "cannot reach the swarm address: \(link.net_why(e))"
+        return Ok((link.start(take s, true, me, MANY + 8, until)?, None))
+    }
+    let (take l, at) = host.listen(k.n, std.net.localhost(0), 1) ?=> |_| "cannot listen"
+    let mut listener = take l
+    let c = call(k, "swarm/connect?arg=/ip4/127.0.0.1/tcp/\(at.port)/p2p/\(name)")?
+    let (take s, _) = host.accept(mut listener, after(k.clock, 5)) ?=> |_| "Kubo did not dial"
+    Ok((link.start(take s, false, me, MANY + 8, until)?, Some(take c)))
+}
+
+type Run {
+    we_dial: bool,
+    we_close: bool,
+}
+
+fn said(out: Stdout, r: Run, name: String) waits {
+    let who = if r.we_dial {
+        "we dial"
+    } else {
+        "Kubo dials"
+    }
+    let _ = stdout.write(out, "\(LABEL): \(who): \(name): ok\n")
+}
+
+fn session(k: Kubo, r: Random, out: Stdout, run: Run) -> Result[(), String] waits {
+    let me = link.identity(r)?
+    let name = p2p.peer_id.display(me.id) ?=> |_| "the peer ID has no text"
+    let (take l, take dial) = connect(k, me, name, run.we_dial)?
+    if l.peer != k.id {
+        return Error("another peer answered")
+    }
+    let mut w = streams.world(take l, take me)
+    session_ping(mut w) ?=> |e| "session ping: \(e)"
+    said(out, run, "session ping")
+    // `ipfs ping` needs what Identify tells Kubo, and dropping the dial's RPC would cancel the dial.
+    while !identified(w) {
+        streams.step(mut w) ?=> |e| "Kubo's identify: \(e)"
+    }
+    if let Some(take c) = dial {
+        let _ = answer(k, take c)?
+    }
+    if run.we_close {
+        stall(mut w) ?=> |e| "stalled stream: \(e)"
+        said(out, run, "two bulk streams and 20 requests past a stalled stream, which resumes")
+        reset_ours(mut w) ?=> |e| "our reset: \(e)"
+        said(out, run, "our reset with unread data")
+        many(mut w) ?=> |e| "many streams: \(e)"
+        said(out, run, "\(MANY) streams opened at once by us")
+        opened_by_kubo(k, mut w, name) ?=> |e| "Kubo's streams: \(e)"
+        said(
+            out,
+            run, "\(CALLS) streams opened at once by Kubo beside bulk, \(late(w)) IDs out of order",
+        )
+        reset_theirs(k, mut w, name) ?=> |e| "Kubo's reset: \(e)"
+        said(out, run, "Kubo's reset with unread data")
+    }
+    leave(k, mut w, name, run.we_close) ?=> |e| "close: \(e)"
+    said(
+        out,
+        run,
+        if run.we_close {
+            "session closed by us"
+        } else {
+            "session closed by Kubo"
+        },
+    )
+    Ok(())
+}
+
+fn run(n: Net, argv: Args, out: Stdout, clock: Clock, r: Random) -> Result[(), String] waits {
+    let (
+        Some(a),
+        Some(b),
+        Some(way),
+    ) = (args.get(argv, 0), args.get(argv, 1), args.get(argv, 2)) else {
+        return Error("usage: kubo API SWARM dial|accept")
+    }
+    let we_dial = way == "dial"
+    if !we_dial && way != "accept" {
+        return Error("usage: kubo API SWARM dial|accept")
+    }
+    let mut k = Kubo(
+        n,
+        clock,
+        api: std.net.parse_addr(a) ?=> |_| "bad RPC address",
+        swarm: std.net.parse_addr(b) ?=> |_| "bad swarm address",
+        id: [],
+        agent: "",
+    )
+    let about = answer(k, call(k, "id")?)?
+    k.id = p2p.peer_id.parse(value(about, "ID")?) ?=> |_| "Kubo's peer ID is not valid"
+    k.agent = value(about, "AgentVersion")?
+    let _ = stdout.write(out, "\(LABEL): peer \(k.agent)\n")
+    for we_close in [true, false] {
+        session(k, r, out, Run(we_dial, we_close))?
+    }
+    Ok(())
+}
+
+pub fn main(
+    n: Net,
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    clock: Clock,
+    r: Random,
+) -> Result[(), Exit] waits {
+    match run(n, argv, out, clock, r) {
+        Ok(()) => Ok(()),
+        Error(why) => {
+            let _ = stderr.write(err, "\(LABEL): failed: \(why)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}
