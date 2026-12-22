@@ -162,12 +162,10 @@ def interleave(sock, dialer):
     expect(sock, frame(UPDATE, ACK, a) + frame(UPDATE, ACK, b))
     split(sock, data(a, b"a") + data(b, b"b") + data(remote, b"z")
           + data(a, b"c", FIN) + data(b, b"d"))
-    # Within each class either stream may be scheduled first.
-    updates = [frame(UPDATE, 0, b, 2), frame(UPDATE, 0, remote, 1)]
+    # Either stream may be scheduled first. Too little was read to return credit.
     replies = [data(a, b"after", FIN), data(b, b"", FIN)]
-    allowed = {u + v + x + y for u, v in itertools.permutations(updates)
-               for x, y in itertools.permutations(replies)}
-    assert exact(sock, sum(map(len, updates + replies))) in allowed
+    allowed = {x + y for x, y in itertools.permutations(replies)}
+    assert exact(sock, sum(map(len, replies))) in allowed
     split(sock, data(b, b"last", FIN) + frame(UPDATE, RST, remote))
 
 
@@ -186,7 +184,7 @@ def window(sock, dialer):
     split(sock, frame(DATA, 0, stream, WINDOW))
     for i in range(64):
         sock.sendall(bytes([97 + i // 4]) * 4096)
-    expect(sock, frame(UPDATE, 0, stream, 3))
+    expect(sock, frame(UPDATE, 0, stream, 16384))
     split(sock, data(stream, b"end", FIN))
 
 

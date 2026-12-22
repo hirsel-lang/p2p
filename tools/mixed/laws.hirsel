@@ -67,3 +67,60 @@ fn broken_runs_are_refused() {
 
     assert(trace.defects(ran(500, false)) == ["no two streams overlapped"])
 }
+
+/// Bytes one read stream moves while every other admitted stream is full and unread.
+fn past_unread(count: u64, want: u64) -> u64 {
+    let budget = result.unwrap(p2p.yamux.reservation(count))
+    let mut a = result.unwrap(p2p.yamux.new(true, budget, 1))
+    let mut b = result.unwrap(p2p.yamux.new(false, budget, 1))
+    let mut block: Bytes = []
+    list.fill(mut block, p2p.yamux.QUANTUM, 7)
+    let mut read = 0u32
+    for i in 0u64 .. count {
+        read = result.unwrap(p2p.yamux.open_stream(mut a))
+        exchange(mut a, mut b)
+        assert(p2p.yamux.accept_stream(mut b) == Ok(read))
+        exchange(mut a, mut b)
+        while i + 1 < count && p2p.yamux.send(mut a, read, block) != Error(Blocked) {
+            exchange(mut a, mut b)
+        }
+    }
+    let mut moved = 0u64
+    while moved < want {
+        let sent = p2p.yamux.send(mut a, read, block)
+        exchange(mut a, mut b)
+        let got = p2p.yamux.recv(mut b, read, 1000)
+        if sent == Error(Blocked) && got == Error(Blocked) {
+            break
+        }
+        if let Ok(data) = got {
+            moved += list.len(data)
+        }
+        exchange(mut a, mut b)
+    }
+    moved
+}
+
+fn exchange(mut a: p2p.yamux.Connection, mut b: p2p.yamux.Connection) {
+    loop {
+        let x = p2p.yamux.poll_output(mut a)
+        let y = p2p.yamux.poll_output(mut b)
+        if x == None && y == None {
+            return
+        }
+        if let Some(frame) = x {
+            result.unwrap(p2p.yamux.feed(mut b, frame))
+        }
+        if let Some(frame) = y {
+            result.unwrap(p2p.yamux.feed(mut a, frame))
+        }
+    }
+}
+
+@test
+fn unread_streams_do_not_stop_a_read_one() {
+    for count in [2u64, 256u64] {
+        let want = 4 * p2p.yamux.WINDOW
+        assert(past_unread(count, want) >= want)
+    }
+}

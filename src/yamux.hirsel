@@ -359,7 +359,12 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
     for k in 0u64 .. count {
         let i = (c.credited + k) % count
         let delta = c.streams[i].consumed
-        if delta > 0 && !abandoned(c, i) && !c.streams[i].remote_fin && c.streams[i].reset == None {
+        // Crumbs would crowd a slow return path and come back as crumb-sized frames. A sender
+        // out of credit still hears of more, because a whole window is then left to read.
+        if delta >= QUANTUM
+            && !abandoned(c, i)
+            && !c.streams[i].remote_fin
+            && c.streams[i].reset == None {
             c.streams[i].consumed = 0
             c.streams[i].credit += delta
             c.credited = i + 1

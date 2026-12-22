@@ -188,17 +188,20 @@ fn window(mut io: Link, mut c: p2p.yamux.Connection) waits {
     split(mut io, mut c, 12)
     assert(p2p.yamux.send(mut c, id, b"next") == Ok(3))
     flush(mut io, mut c)
-    // Exhaust the opposite direction too. Reading three bytes funds exactly three.
+    // Exhaust the opposite direction too. Credit returns a frame at a time.
     split(mut io, mut c, 12)
     for i in 0u64 .. 16 {
         result.unwrap(p2p.yamux.feed(mut c, read(mut io, 16384)))
     }
     assert(p2p.yamux.poll_output(mut c) == None)
     assert(p2p.yamux.recv(mut c, id, 3) == Ok(b"aaa"))
+    assert(p2p.yamux.poll_output(mut c) == None)
+    list.clear(mut block)
+    list.fill(mut block, 16381, 97)
+    assert(p2p.yamux.recv(mut c, id, 16381) == Ok(clone(block)))
     flush(mut io, mut c)
     split(mut io, mut c, 15)
     let mut expected: Bytes = []
-    list.fill(mut expected, 16381, 97)
     for i in 1u64 .. 16 {
         list.fill(mut expected, 16384, int.narrow(97 + i))
     }

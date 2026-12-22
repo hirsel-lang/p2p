@@ -137,20 +137,22 @@ fn stalled_reader() {
     }
     assert(yamux.send(mut a, slow, b"x") == Error(Blocked))
     assert(yamux.recv(mut b, slow, 3) == Ok([0, 42, 42]))
+    assert(yamux.poll_output(mut b) == None)
+    assert(result.is_ok(yamux.recv(mut b, slow, yamux.QUANTUM - 3)))
     let credit = option.unwrap(yamux.poll_output(mut b))
-    assert(credit == hex("000100000000000100000003"))
+    assert(credit == hex("000100000000000100004000"))
     one_byte(mut a, list.slice(credit, 0, 11))
     assert(yamux.send(mut a, slow, b"more") == Error(Blocked))
     one_byte(mut a, list.slice(credit, 11, 12))
-    assert(yamux.send(mut a, slow, b"more") == Ok(3))
+    block[0] = 16
+    assert(yamux.send(mut a, slow, block) == Ok(yamux.QUANTUM))
     transfer(mut a, mut b)
     assert(yamux.send(mut a, slow, b"e") == Error(Blocked))
     let all = result.unwrap(yamux.recv(mut b, slow, yamux.WINDOW))
     assert(list.len(all) == yamux.WINDOW)
-    for k in 1u64 .. 16 {
-        assert(all[k * yamux.QUANTUM - 3] == int.narrow(k))
+    for k in 0u64 .. 16 {
+        assert(all[k * yamux.QUANTUM] == int.narrow(k + 1))
     }
-    assert(list.slice(all, yamux.WINDOW - 3, yamux.WINDOW) == b"mor")
 }
 
 @test
