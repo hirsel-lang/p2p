@@ -421,7 +421,9 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
     for k in 0u64 .. count {
         let i = (c.turn + k) % count
         let n = list.len(c.streams[i].tx)
-        let fin = c.streams[i].closing
+        // Go peers act on a FIN before they store its frame's body, so a waiting reader would miss
+        // the body. The FIN goes in a frame of its own.
+        let fin = c.streams[i].closing && n == 0
         if abandoned(c, i)
             || c.streams[i].reset != None
             || c.streams[i].local_fin
