@@ -587,6 +587,33 @@ fn a_window_shrinks_with_a_queue_and_grows_again_without() {
 }
 
 @test
+fn one_slow_round_does_not_end_fast_growth() {
+    let (mut c, mut p) = far(1)
+    yamux.path(mut c, 200000, 150000)
+    trips(mut c, mut p, [0], 2)
+    yamux.path(mut c, 150000, 150000)
+    // Without the slow round 8 are enough. Steps of a 32nd need about 150.
+    trips(mut c, mut p, [0], 24)
+    assert(p.streams[0].credit == LONGEST)
+}
+
+@test
+fn a_window_settles_at_what_the_path_carries() {
+    let carries = 1048576u64
+    let (mut c, mut p) = far(1)
+    for n in 0u64 .. 80 {
+        // What does not fit the path waits in its queue.
+        let rtt = 150000 * std.order.max(p.streams[0].credit, carries) / carries
+        yamux.path(mut c, int.narrow(rtt), 150000)
+        trips(mut c, mut p, [0], 1)
+        if n >= 16 {
+            assert(p.streams[0].credit <= carries / 4 * 5)
+            assert(p.streams[0].credit >= carries / 4 * 3)
+        }
+    }
+}
+
+@test
 fn windows_stay_short_without_cause() {
     // 0: 48 busy streams, 1: no ping is answered, 2: a queue, 3: a slow reader, 4: no known path.
     for case in 0u64 .. 5 {

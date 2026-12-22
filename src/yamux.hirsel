@@ -109,7 +109,8 @@ pub opaque type Connection {
     probe: Probe,
     probes: u32,
     backoff: u64,
-    queued: bool,
+    /// The part of its size a window grows by, from a 32nd to the whole.
+    part: u64,
 }
 
 fn storage(n: u64) -> u64 {
@@ -209,7 +210,7 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         probe: Idle,
         probes: 0x79616d75,
         backoff: 1,
-        queued: false,
+        part: 1,
     ))
 }
 

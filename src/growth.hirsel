@@ -75,15 +75,18 @@ fn probe(mut c: Connection) -> Option[Bytes] {
 }
 
 /// Ends a round. A stream that read most of its window in one round trip was held back by it.
-/// It doubles until the carrier first shows a queue, then grows by a 32nd. A queue instead limits
-/// each stream to what it would have read at the quickest round trip.
+/// It doubles until the carrier shows a queue, then grows by a 32nd, a 16th and so on back to
+/// doubling: one slow round costs little, and a full path is not overrun by much. A queue instead
+/// limits each stream to what it would have read at the quickest round trip.
 fn ended(mut c: Connection) {
     c.probe = Idle
     if c.rtt == 0 {
         return
     }
     let clear = c.rtt <= c.least + std.order.max(c.least / 32, 300)
-    c.queued = c.queued || !clear
+    if !clear {
+        c.part = 32
+    }
     let mut busy = 0u64
     for s in c.streams {
         if s.turned >= WINDOW / 4 {
@@ -112,11 +115,7 @@ fn ended(mut c: Connection) {
         if turned < size / 4 * 3 || window.buffered > size / 4 {
             continue
         }
-        let step = if c.queued {
-            std.order.max(size / 32, QUANTUM)
-        } else {
-            size
-        }
+        let step = std.order.max(size / c.part, QUANTUM)
         let more = std.order.min(std.order.min(step, share - window.extra), room(c, window))
         if more < QUANTUM {
             continue
@@ -129,6 +128,9 @@ fn ended(mut c: Connection) {
         c.spare = spare
         c.longest = std.order.max(c.longest, window.extra)
         grew = true
+    }
+    if grew {
+        c.part = std.order.max(c.part / 2, 1)
     }
     c.backoff = if grew || !clear {
         1
