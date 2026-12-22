@@ -1,0 +1,208 @@
+/// The shared mixed-traffic file, hirsel.perf.mixed/1.
+pub type File: codec {
+    schema: String,
+    bin_ms: u64,
+    virtual_bin_ms: u64,
+    cases: List[Case],
+}
+
+pub type Case: codec {
+    id: String,
+    clock: String,
+    link: Link,
+    receive_budget_bytes: Option[u64],
+    admitted_streams: Option[u64],
+    phases: List[Phase],
+    tail_ms: u64,
+    actions: List[Action],
+    calls: Option[Calls],
+}
+
+pub type Link: codec {
+    rtt_ms: u64,
+    up_bps: u64,
+    down_bps: u64,
+    loss_ppm: u64,
+    credit_delay_ms: u64,
+}
+
+pub type Phase: codec {
+    name: String,
+    from_ms: u64,
+    to_ms: u64,
+}
+
+pub type Action: codec {
+    at_ms: Option[u64],
+    after: Option[String],
+    @wire("do") act: String,
+    stream: String,
+    sender: Option[String],
+    count: Option[u64],
+    bytes: Option[u64],
+    hold: Option[bool],
+    bps: Option[u64],
+}
+
+pub type Calls: codec + cross {
+    from_ms: u64,
+    to_ms: u64,
+    period_us: u64,
+    request_bytes: u64,
+    reply_bytes: u64,
+    timeout_ms: u64,
+}
+
+pub type Act: cross + key =
+    Open(limit: Option[u64], hold: bool)
+    | Drain(Option[u64])
+    | Close
+    | Stop
+    | Reset
+
+/// One action on `count` streams from number `first`.
+pub type Step: cross {
+    at_ns: u64,
+    after: Option[u64],
+    first: u64,
+    count: u64,
+    act: Act,
+}
+
+/// What both peers follow. `client_sends` has one entry for each stream, in number order.
+pub type Load: cross {
+    steps: List[Step],
+    client_sends: List[bool],
+    calls: Option[Calls],
+    end_ns: u64,
+    tail_ns: u64,
+    bin_ns: u64,
+    slots: u64,
+    budget: Option[u64],
+    credit_delay_ns: u64,
+}
+
+pub type Refusal = NotApplicable(String) | Invalid(String)
+
+const MS: u64 = 1000000
+
+/// The most streams one Yamux connection holds, and so the default.
+const MOST: u64 = 256
+
+pub fn parse(text: String) -> Result[File, String] {
+    let format: std.json.Format[File] = result.unwrap(std.json.interop(IgnoreUnknown))
+    match std.json.from_string(format, text, 16777216) {
+        Ok(take f) => if f.schema == "hirsel.perf.mixed/1" {
+            Ok(take f)
+        } else {
+            Error("unknown scenario schema")
+        },
+        Error(_) => Error("the scenario file does not parse"),
+    }
+}
+
+fn known(names: List[(String, u64, u64)], name: String) -> Result[(u64, u64), String] {
+    for (n, first, count) in names {
+        if n == name {
+            return Ok((first, count))
+        }
+    }
+    Error("no stream is named \(name)")
+}
+
+/// The case as both peers run it. Yamux promises every admitted stream 256 KiB, so `budget`
+/// is the case's own or that promise, whichever is larger.
+pub fn load(f: File, c: Case) -> Result[(Load, List[String]), Refusal] {
+    let slots = option.unwrap_or(c.admitted_streams, MOST)
+    if slots == 0 || slots > MOST {
+        return Error(NotApplicable("a connection admits 1 to \(MOST) streams"))
+    }
+    if c.link.loss_ppm > 0 && c.clock == "virtual" {
+        return Error(NotApplicable("the simulated TCP carrier has no packets to lose"))
+    }
+    let budget: Option[u64] = match c.receive_budget_bytes {
+        Some(b) => Some(std.order.max(b, slots * p2p.yamux.WINDOW)),
+        None => None,
+    }
+    let mut names: List[(String, u64, u64)] = []
+    let mut rows: List[String] = []
+    let mut client_sends: List[bool] = []
+    let mut steps: List[Step] = []
+    for a in c.actions {
+        let act: Act = if a.act == "open" {
+            Open(limit: a.bytes, hold: option.unwrap_or(a.hold, false))
+        } else if a.act == "drain" {
+            Drain(a.bps)
+        } else if a.act == "close" {
+            Close
+        } else if a.act == "reset" {
+            Reset
+        } else if a.act == "stop" {
+            Stop
+        } else {
+            return Error(Invalid("unknown action \(a.act)"))
+        }
+        if a.act == "open" {
+            let count = option.unwrap_or(a.count, 1)
+            let client = match a.sender {
+                Some(s) => s == "client",
+                None => return Error(Invalid("an open names no sender")),
+            }
+            list.push(mut names, (clone(a.stream), list.len(rows), count))
+            for i in 0u64 .. count {
+                list.push(
+                    mut rows,
+                    if count == 1 {
+                        clone(a.stream)
+                    } else {
+                        "\(a.stream)\(i)"
+                    },
+                )
+                list.push(mut client_sends, client)
+            }
+        }
+        let (first, count) = known(names, a.stream) ?=> Invalid
+        let after: Option[u64] = match a.after {
+            None => None,
+            Some(name) => {
+                let (n, _) = known(names, name) ?=> Invalid
+                if act == Close
+                    || act == Reset
+                    || a.act == "open"
+                    || client_sends[n] != client_sends[first] {
+                    return Error(Invalid(
+                        "only the reader of both streams can wait for the end of one",
+                    ))
+                }
+                Some(n)
+            },
+        }
+        list.push(
+            mut steps,
+            Step(at_ns: option.unwrap_or(a.at_ms, 0) * MS, after, first, count, act),
+        )
+    }
+    let mut end = 0u64
+    for p in c.phases {
+        end = std.order.max(end, p.to_ms)
+    }
+    Ok((
+        Load(
+            steps: take steps,
+            client_sends: take client_sends,
+            calls: c.calls,
+            end_ns: end * MS,
+            tail_ns: c.tail_ms * MS,
+            bin_ns: MS
+                * if c.clock == "virtual" {
+                    f.virtual_bin_ms
+                } else {
+                    f.bin_ms
+                },
+            slots,
+            budget,
+            credit_delay_ns: c.link.credit_delay_ms * MS,
+        ),
+        take rows,
+    ))
+}

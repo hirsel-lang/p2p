@@ -22,9 +22,10 @@ jobs:
     with:
       tests: |-
         . --grant Tasks
+        tools/mixed --grant Tasks
       required: |-
         hirsel.ai/p2p@1/vectors/addresses
-      floors: '{". --grant Tasks":40}'
+      floors: '{". --grant Tasks":40,"tools/mixed --grant Tasks":1}'
       corpus: |-
         . --grant Tasks --exact hirsel.ai/p2p@1/vectors/addresses
       corpus-required: |-

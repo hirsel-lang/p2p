@@ -1,0 +1,69 @@
+const MS: u64 = 1000000
+
+fn step(at_ms: u64, after: Option[u64], first: u64, act: scenario.Act) -> scenario.Step {
+    scenario.Step(at_ns: at_ms * MS, after, first, count: 1, act)
+}
+
+/// The client sends 64 KiB on A from time zero and on B from `second_ms`. With `wait`, the
+/// server reads A only once B has ended.
+fn ran(second_ms: u64, wait: bool) -> trace.Run {
+    let whole: scenario.Act = Open(limit: Some(65536), hold: false)
+    let mut steps: List[scenario.Step] = [step(0, None, 0, whole)]
+    if wait {
+        list.push(mut steps, step(0, None, 0, Drain(Some(0))))
+    }
+    list.push(mut steps, step(second_ms, None, 1, whole))
+    if wait {
+        list.push(mut steps, step(0, Some(1), 0, Drain(None)))
+    }
+    let load = scenario.Load(
+        steps: take steps,
+        client_sends: [true, true],
+        calls: None,
+        end_ns: 1000 * MS,
+        tail_ns: 1000 * MS,
+        bin_ns: MS,
+        slots: 2,
+        budget: None,
+        credit_delay_ns: 0,
+    )
+    let link = scenario.Link(
+        rtt_ms: 10,
+        up_bps: 8000000,
+        down_bps: 8000000,
+        loss_ppm: 0,
+        credit_delay_ms: 0,
+    )
+    let (take a, take b) = result.unwrap(carrier.simulate(load, link, 1))
+    trace.Run(
+        sha256: "",
+        case: "",
+        revision: "",
+        names: ["A", "B"],
+        load: take load,
+        medium: "simulated",
+        simulated: true,
+        client: carrier.Report(facts: take a, samples: []),
+        server: carrier.Report(facts: take b, samples: []),
+    )
+}
+
+@test
+fn broken_runs_are_refused() {
+    let whole = ran(10, true)
+    assert(trace.defects(whole) == [])
+
+    let mut apart = clone(whole)
+    apart.server.facts.receives[0].conn += 1
+    assert(trace.defects(apart) == ["A ran on another connection"])
+
+    let mut short = clone(whole)
+    short.load.end_ns = short.client.facts.end_ns + 1
+    assert(trace.defects(short) == ["the last phase did not finish"])
+
+    let mut lost = clone(whole)
+    lost.server.facts.receives[0].received -= 1
+    assert(list.contains(trace.defects(lost), "A does not account for its bytes"))
+
+    assert(trace.defects(ran(500, false)) == ["no two streams overlapped"])
+}

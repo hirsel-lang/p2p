@@ -67,3 +67,17 @@ Only the endpoint receives a loopback Net grant. Each case opens a fresh TCP con
 The Python peer encodes public wire formats independently. Both roles exercise multistream listing and fallback, split Ping and Identify, and [Yamux](https://github.com/hashicorp/yamux/blob/master/spec.md) stream and connection control. The endpoint forces one-byte reads for small frames and combines selection with the first five payload bytes in a single feed where applicable. This keeps the split and over-read checks independent of TCP packet boundaries. The Identify receiver returns its re-encoding on stdout so that the protocol stays one-way.
 
 These tests use public identity fixtures and plaintext streams. Noise coverage is limited to the two-byte length boundary. The checks establish neither authenticated transport nor compatibility with a deployed peer.
+
+## Mixed traffic
+
+`tools/mixed` runs one case of the shared [mixed-traffic scenario](https://github.com/hirsel-lang/hirsel/tree/main/tools/perf/portable/mixed) with bulk streams, slow or stopped readers and small calls on one Yamux connection. It writes a trace for that harness's judge and exits with 1 when the trace is not a complete record of one connection.
+
+```sh
+cd tools/mixed
+hirsel build . --release --frozen -o mixed
+./mixed --scenario scenario.json --case budget --trace trace.json
+```
+
+Paths are relative to the working directory. Cases on a virtual clock use a simulated ordered carrier, so they cover neither TCP nor packet loss. Yamux promises each admitted stream 256 KiB, and the trace reports that promise when it is larger than the case's budget.
+
+MetalBear's [Rammux post](https://metalbear.com/blog/rammux/) and [transit rules](https://github.com/Razz4780/rammux/blob/13e538f3bd69aa2db87fa3dbd6d3789f03c81a04/TRANSIT_CONTROL.md) prompted this test. It uses none of their code, and their results belong to their own configuration.

@@ -1,0 +1,985 @@
+/// One end of the connection: the engine and the application over it, driven by whoever
+/// moves the bytes. Times are nanoseconds from the agreed start.
+pub type Peer {
+    client: bool,
+    conn: u64,
+    load: scenario.Load,
+    c: p2p.yamux.Connection,
+    came: tap.Tap,
+    went: tap.Tap,
+    table: Bytes,
+    next: u64,
+    waits: List[u64],
+    acted: List[Acted],
+    sends: List[Send],
+    receives: List[Receive],
+    call: u64,
+    calls: List[Call],
+    open_calls: List[u64],
+    fresh: List[Fresh],
+    serving: List[Serving],
+    served: List[Served],
+    held_back: Deque[(u64, Bytes)],
+    ending: bool,
+    taken: u64,
+    peak_held: u64,
+    bins: u64,
+    bin: u64,
+    sent_bins: List[u32],
+    consumed_bins: List[u32],
+    held_bins: List[u32],
+}
+
+pub type Acted: cross {
+    row: u64,
+    at_ns: u64,
+}
+
+pub type SendState: cross + key = Waiting | Asked | Sending | Closed | Gone
+
+pub type Send: cross {
+    number: u64,
+    conn: u64,
+    state: SendState,
+    id: u32,
+    limit: Option[u64],
+    hold: bool,
+    head: u64,
+    sent: u64,
+    since: u64,
+    cause: Cause,
+    window_ns: u64,
+    socket_ns: u64,
+}
+
+type Cause: cross + key = Free | Window | Socket
+
+pub type End: cross + key = Unfinished | Finished | Left | Stopped | Reset
+
+pub type Receive: cross {
+    number: u64,
+    conn: u64,
+    id: u32,
+    opened: Option[u64],
+    ended: Option[u64],
+    end: End,
+    leaving: bool,
+    bps: Option[u64],
+    paced: u64,
+    tokens: u64,
+    received: u64,
+    consumed: u64,
+    discarded: u64,
+    bad: u64,
+}
+
+pub type Outcome: cross + key = Pending | Ok | Timeout | Refused | Missed | Reset | Mismatch
+
+pub type Call: cross {
+    due: u64,
+    sent: Option[u64],
+    done: Option[u64],
+    outcome: Outcome,
+    id: u32,
+    at: u64,
+    got: u64,
+}
+
+type Fresh {
+    id: u32,
+    head: Bytes,
+}
+
+type Serving {
+    id: u32,
+    call: u64,
+    got: u64,
+    replied: u64,
+    asked: bool,
+}
+
+pub type Served: cross {
+    call: u64,
+    conn: u64,
+}
+
+pub type Facts: cross {
+    conn: u64,
+    acted: List[Acted],
+    sends: List[Send],
+    receives: List[Receive],
+    calls: List[Call],
+    served: List[Served],
+    bins: u64,
+    sent_bins: List[u32],
+    consumed_bins: List[u32],
+    held_bins: List[u32],
+    updates: u64,
+    credit: u64,
+    peak_held: u64,
+    end_ns: u64,
+}
+
+const NEVER: u64 = 0xffffffffffffffff
+
+const HEAD: u64 = 8
+
+const READ: u64 = 65536
+
+const BIT_NS: u64 = 8000000000
+
+/// A paced reader looks again this often.
+const PACE_NS: u64 = 1000000
+
+/// How much unused allowance a paced reader keeps.
+const BURST_NS: u64 = 5000000
+
+pub fn new(client: bool, conn: u64, load: scenario.Load) -> Result[Peer, p2p.yamux.Error] {
+    let budget = p2p.yamux.reservation(load.slots)?
+    let mut c = p2p.yamux.new(client, budget, load.slots)?
+    let mut table: Bytes = list.with_capacity(READ + 251)
+    for i in 0u64 .. READ + 251 {
+        list.push(mut table, int.narrow((13 * i + 19) % 251))
+    }
+    let mut sends: List[Send] = []
+    let mut receives: List[Receive] = []
+
+    for number in 0u64 .. list.len(load.client_sends) {
+        if load.client_sends[number] == client {
+            list.push(
+                mut sends,
+                Send(
+                    number,
+                    conn,
+                    state: Waiting,
+                    id: 0,
+                    limit: None,
+                    hold: false,
+                    head: 0,
+                    sent: 0,
+                    since: 0,
+                    cause: Free,
+                    window_ns: 0,
+                    socket_ns: 0,
+                ),
+            )
+        } else {
+            list.push(
+                mut receives,
+                Receive(
+                    number,
+                    conn,
+                    id: 0,
+                    opened: None,
+                    ended: None,
+                    end: Unfinished,
+                    leaving: false,
+                    bps: None,
+                    paced: 0,
+                    tokens: 0,
+                    received: 0,
+                    consumed: 0,
+                    discarded: 0,
+                    bad: 0,
+                ),
+            )
+        }
+    }
+    let bins = (load.end_ns + load.tail_ns) / load.bin_ns + 1
+    let cells = bins * list.len(load.client_sends)
+    Ok(Peer(
+        client,
+        conn,
+        load: clone(load),
+        c: take c,
+        came: tap.new(),
+        went: tap.new(),
+        table: take table,
+        next: 0,
+        waits: [],
+        acted: [],
+        sends: take sends,
+        receives: take receives,
+        call: 0,
+        calls: [],
+        open_calls: [],
+        fresh: [],
+        serving: [],
+        served: [],
+        held_back: deque.new(),
+        ending: false,
+        taken: 0,
+        peak_held: 0,
+        bins,
+        bin: 0,
+        sent_bins: zeros(cells),
+        consumed_bins: zeros(cells),
+        held_bins: zeros(cells),
+    ))
+}
+
+/// Removes entry `i` and moves the last one into its place.
+fn forget[T](mut xs: List[T], i: u64) {
+    let last = list.len(xs) - 1
+    if i != last {
+        list.swap(mut xs, i, last)
+    }
+    let _ = list.pop(mut xs)
+}
+
+fn zeros(n: u64) -> List[u32] {
+    let mut out: List[u32] = list.with_capacity(n)
+    list.fill(mut out, n, 0)
+    take out
+}
+
+fn credit_only(frame: Bytes) -> bool {
+    let word: u32 = list.word_be(frame, 0)
+    let value: u32 = list.word_be(frame, 8)
+    word == 0x00010000 && value > 0
+}
+
+/// `n` payload bytes of stream `k` from offset `at`.
+pub fn pattern(table: Bytes, k: u64, at: u64, n: u64) -> View[Bytes] in table {
+    // 13 * 41 = 31 modulo 251, so stream k is stream 0 shifted by 41 k.
+    let from = (at + 41 * k) % 251
+    list.slice(table, from, from + n)
+}
+
+fn wrong(table: Bytes, k: u64, at: u64, got: Bytes) -> u64 {
+    let n = list.len(got)
+    let want = pattern(table, k, at, n)
+    if got == want {
+        return 0
+    }
+    let mut bad = 0u64
+    for i in 0u64 .. n {
+        if got[i] != want[i] {
+            bad += 1
+        }
+    }
+    bad
+}
+
+fn add(mut cells: List[u32], bins: u64, bin: u64, number: u64, n: u64) {
+    if bin < bins {
+        cells[number * bins + bin] += int.narrow(n)
+    }
+}
+
+pub fn held(p: Peer) -> u64 {
+    p.came.data - p.taken
+}
+
+fn mark(mut p: Peer, now: u64) {
+    let last = std.order.min(now / p.load.bin_ns, p.bins - 1)
+    for i in 0u64 .. list.len(p.receives) {
+        let r = p.receives[i]
+        if r.opened == None || r.end != Unfinished {
+            continue
+        }
+        let got = int.saturating_sub(tap.flow(p.came, r.id).data, HEAD)
+        p.receives[i].received = got
+        let held: u32 = int.narrow(got - r.consumed - r.discarded)
+        for b in p.bin .. last + 1 {
+            let cell = r.number * p.bins + b
+            if p.held_bins[cell] < held {
+                p.held_bins[cell] = held
+            }
+        }
+    }
+    p.bin = last
+    p.peak_held = std.order.max(p.peak_held, held(p))
+}
+
+pub fn input(mut p: Peer, now: u64, data: Bytes) -> Result[(), p2p.yamux.Error] {
+    tap.pass(mut p.came, data)
+    p2p.yamux.feed(mut p.c, data)?
+    mark(mut p, now)
+    Ok(())
+}
+
+fn due(p: Peer, now: u64, s: scenario.Step) -> bool {
+    match s.after {
+        None => now >= s.at_ns,
+        Some(number) => {
+            for r in p.receives {
+                if r.number == number {
+                    return r.end != Unfinished
+                }
+            }
+            false
+        },
+    }
+}
+
+fn act(mut p: Peer, now: u64, row: u64) -> Result[(), p2p.yamux.Error] {
+    let s = p.load.steps[row]
+    let mut mine = false
+    for i in 0u64 .. list.len(p.sends) {
+        let number = p.sends[i].number
+        if number < s.first || number >= s.first + s.count {
+            continue
+        }
+        match s.act {
+            Open(limit: limit, hold: hold) => {
+                p.sends[i].state = Asked
+                p.sends[i].limit = limit
+                p.sends[i].hold = hold
+                p.sends[i].since = now
+                mine = true
+            },
+            Close => {
+                finish(mut p, i)?
+                mine = true
+            },
+            Reset => {
+                if p.sends[i].state == Sending || p.sends[i].state == Closed {
+                    p2p.yamux.reset(mut p.c, p.sends[i].id, 0)?
+                    p.sends[i].state = Gone
+                }
+                mine = true
+            },
+            _ => (),
+        }
+    }
+    for i in 0u64 .. list.len(p.receives) {
+        let number = p.receives[i].number
+        if number < s.first || number >= s.first + s.count {
+            continue
+        }
+        match s.act {
+            Drain(bps) => {
+                p.receives[i].bps = bps
+                p.receives[i].paced = now
+                p.receives[i].tokens = 0
+                mine = true
+            },
+            Close => {
+                p.receives[i].leaving = true
+            },
+            Stop => {
+                mark(mut p, now)
+                if p.receives[i].opened != None && p.receives[i].end == Unfinished {
+                    p2p.yamux.reset(mut p.c, p.receives[i].id, 0)?
+                    gone(mut p, now, i, Stopped)
+                }
+                mine = true
+            },
+            _ => (),
+        }
+    }
+    if mine {
+        list.push(mut p.acted, Acted(row, at_ns: now))
+    }
+    Ok(())
+}
+
+/// The stream ended with bytes the application never read.
+fn gone(mut p: Peer, now: u64, i: u64, end: End) {
+    let r = p.receives[i]
+    let unread = r.received - r.consumed - r.discarded
+    p.receives[i].discarded += unread
+    p.taken += unread
+    p.receives[i].end = end
+    p.receives[i].ended = Some(now)
+}
+
+fn finish(mut p: Peer, i: u64) -> Result[(), p2p.yamux.Error] {
+    if p.sends[i].state == Asked {
+        // It ends as soon as it is admitted, with nothing but its header.
+        p.sends[i].limit = Some(0)
+        p.sends[i].hold = false
+    }
+    if p.sends[i].state == Sending {
+        match p2p.yamux.close(mut p.c, p.sends[i].id) {
+            Ok(()) => {
+                p.sends[i].state = Closed
+            },
+            Error(Reset(_)) => (),
+            Error(e) => return Error(e),
+        }
+    }
+    Ok(())
+}
+
+fn number_of(head: Bytes) -> u64 {
+    int.widen((list.word_be(head, 4) : u32))
+}
+
+fn header(kind: u32, number: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(HEAD)
+    list.put_word_be(mut out, kind)
+    list.put_word_be(mut out, (int.narrow(number) : u32))
+    take out
+}
+
+fn arrivals(mut p: Peer, now: u64) -> Result[(), p2p.yamux.Error] {
+    loop {
+        match p2p.yamux.accept_stream(mut p.c) {
+            Ok(id) => list.push(mut p.fresh, Fresh(id, head: [])),
+            Error(Blocked) => break,
+            Error(e) => return Error(e),
+        }
+    }
+    let mut i = 0u64
+    while i < list.len(p.fresh) {
+        let id = p.fresh[i].id
+        let mut keep = true
+        match p2p.yamux.recv(mut p.c, id, HEAD - list.len(p.fresh[i].head)) {
+            Ok(got) => {
+                p.taken += list.len(got)
+                list.append(mut p.fresh[i].head, got)
+                if list.len(p.fresh[i].head) == HEAD {
+                    keep = false
+                    let number = number_of(p.fresh[i].head)
+                    let kind: u32 = list.word_be(p.fresh[i].head, 0)
+                    if kind == 1 {
+                        list.push(mut p.served, Served(call: number, conn: p.conn))
+                        list.push(
+                            mut p.serving,
+                            Serving(id, call: number, got: 0, replied: 0, asked: false),
+                        )
+                    } else {
+                        p2p.yamux.close(mut p.c, id)?
+                        for k in 0u64 .. list.len(p.receives) {
+                            if p.receives[k].number == number {
+                                p.receives[k].id = id
+                                p.receives[k].opened = Some(now)
+                            }
+                        }
+                    }
+                } else if list.is_empty(got) {
+                    return Error(Truncated)
+                }
+            },
+            Error(Blocked) => (),
+            Error(Reset(_)) => {
+                keep = false
+                p.taken += tap.flow(p.came, id).data - list.len(p.fresh[i].head)
+                retire(mut p, id)?
+            },
+            Error(e) => return Error(e),
+        }
+        if keep {
+            i += 1
+        } else {
+            forget(mut p.fresh, i)
+        }
+    }
+    Ok(())
+}
+
+fn retire(mut p: Peer, id: u32) -> Result[(), p2p.yamux.Error] {
+    p2p.yamux.release(mut p.c, id)?
+    tap.forget(mut p.came, id)
+    tap.forget(mut p.went, id)
+    Ok(())
+}
+
+fn read(mut p: Peer, now: u64, i: u64) -> Result[(), p2p.yamux.Error] {
+    loop {
+        let r = p.receives[i]
+        let mut room = READ
+        if let Some(bps) = r.bps {
+            if !r.leaving {
+                let tokens = std.order.min(r.tokens + (now - r.paced) * bps, BURST_NS * bps)
+                p.receives[i].tokens = tokens
+                p.receives[i].paced = now
+                room = std.order.min(READ, tokens / BIT_NS)
+                if room == 0 {
+                    return Ok(())
+                }
+            }
+        }
+        match p2p.yamux.recv(mut p.c, r.id, room) {
+            Ok(got) => {
+                let n = list.len(got)
+                p.taken += n
+                if n == 0 {
+                    p.receives[i].end = if r.leaving {
+                        Left
+                    } else {
+                        Finished
+                    }
+                    p.receives[i].ended = Some(now)
+                    return Ok(())
+                }
+                if r.leaving {
+                    p.receives[i].discarded += n
+                    continue
+                }
+                p.receives[i].bad += wrong(p.table, r.number, r.consumed, got)
+                p.receives[i].consumed += n
+                if r.bps != None {
+                    p.receives[i].tokens -= n * BIT_NS
+                }
+                add(mut p.consumed_bins, p.bins, now / p.load.bin_ns, r.number, n)
+            },
+            Error(Blocked) => return Ok(()),
+            Error(Reset(_)) => {
+                gone(mut p, now, i, Reset)
+                return retire(mut p, r.id)
+            },
+            Error(e) => return Error(e),
+        }
+    }
+}
+
+fn serve(mut p: Peer) -> Result[(), p2p.yamux.Error] {
+    let Some(calls) = p.load.calls else {
+        return Ok(())
+    }
+    let mut i = 0u64
+    while i < list.len(p.serving) {
+        let id = p.serving[i].id
+        let outcome = serve_one(mut p, i, calls)
+        let mut done = false
+        match outcome {
+            Ok(finished) => {
+                done = finished
+            },
+            Error(Blocked) => (),
+            Error(Reset(_)) => {
+                p.taken += tap.flow(p.came, id).data - HEAD - p.serving[i].got
+                retire(mut p, id)?
+                done = true
+            },
+            Error(e) => return Error(e),
+        }
+        if done {
+            forget(mut p.serving, i)
+        } else {
+            i += 1
+        }
+    }
+    Ok(())
+}
+
+fn serve_one(mut p: Peer, i: u64, calls: scenario.Calls) -> Result[bool, p2p.yamux.Error] {
+    let id = p.serving[i].id
+    let n = p.serving[i].call
+    while !p.serving[i].asked {
+        let got = p2p.yamux.recv(mut p.c, id, READ)?
+        let at = p.serving[i].got
+        p.taken += list.len(got)
+        p.serving[i].got += list.len(got)
+        let ended = list.is_empty(got)
+        if wrong(p.table, n, at, got) > 0 || (ended && at != calls.request_bytes) {
+            p.taken += tap.flow(p.came, id).data - HEAD - p.serving[i].got
+            p2p.yamux.reset(mut p.c, id, 1)?
+            return Ok(true)
+        }
+        p.serving[i].asked = ended
+    }
+    while p.serving[i].replied < calls.reply_bytes {
+        let at = p.serving[i].replied
+        let want = std.order.min(calls.reply_bytes - at, READ)
+        let sent = p2p.yamux.send(mut p.c, id, pattern(p.table, n + 128, at, want))?
+        p.serving[i].replied += sent
+        if p.serving[i].replied == calls.reply_bytes {
+            p2p.yamux.close(mut p.c, id)?
+        }
+    }
+    match p2p.yamux.release(mut p.c, id) {
+        Ok(()) => {
+            tap.forget(mut p.came, id)
+            tap.forget(mut p.went, id)
+            Ok(true)
+        },
+        Error(e) => Error(e),
+    }
+}
+
+fn call(mut p: Peer, now: u64) -> Result[(), p2p.yamux.Error] {
+    let Some(calls) = p.load.calls else {
+        return Ok(())
+    }
+    if !p.client {
+        return Ok(())
+    }
+    let timeout = calls.timeout_ms * 1000000
+    loop {
+        let at = calls.from_ms * 1000000 + p.call * calls.period_us * 1000
+        if at >= calls.to_ms * 1000000 || at > now {
+            break
+        }
+        list.push(mut p.open_calls, p.call)
+        list.push(
+            mut p.calls,
+            Call(due: at, sent: None, done: None, outcome: Pending, id: 0, at: 0, got: 0),
+        )
+        p.call += 1
+    }
+    let mut i = 0u64
+    while i < list.len(p.open_calls) {
+        let n = p.open_calls[i]
+        let id = p.calls[n].id
+        let mut outcome = Pending
+        if now >= p.calls[n].due + timeout {
+            outcome = if p.calls[n].sent == None {
+                Missed
+            } else {
+                Timeout
+            }
+        } else {
+            match call_one(mut p, now, n, calls) {
+                Ok(o) => {
+                    outcome = o
+                },
+                Error(Blocked) | Error(Limit) => (),
+                Error(Reset(_)) => {
+                    outcome = if p.calls[n].got == 0 {
+                        Refused
+                    } else {
+                        Reset
+                    }
+                },
+                Error(e) => return Error(e),
+            }
+        }
+        if outcome == Pending {
+            i += 1
+            continue
+        }
+        p.calls[n].outcome = outcome
+        if id != 0 || p.calls[n].id != 0 {
+            let id = p.calls[n].id
+            p.taken += tap.flow(p.came, id).data - p.calls[n].got
+            if outcome == Timeout || outcome == Missed || outcome == Mismatch {
+                p2p.yamux.reset(mut p.c, id, 0)?
+                tap.forget(mut p.came, id)
+                tap.forget(mut p.went, id)
+            } else {
+                retire(mut p, id)?
+            }
+        }
+        forget(mut p.open_calls, i)
+    }
+    Ok(())
+}
+
+fn call_one(
+    mut p: Peer,
+    now: u64,
+    n: u64,
+    calls: scenario.Calls,
+) -> Result[Outcome, p2p.yamux.Error] {
+    if p.calls[n].id == 0 {
+        p.calls[n].id = p2p.yamux.open_stream(mut p.c)?
+        tap.track(mut p.came, p.calls[n].id)
+    }
+    let id = p.calls[n].id
+    while p.calls[n].at < HEAD + calls.request_bytes {
+        let at = p.calls[n].at
+        let sent = if at < HEAD {
+            let head = header(1, n)
+            p2p.yamux.send(mut p.c, id, list.slice(head, at, HEAD))?
+        } else {
+            let from = at - HEAD
+            let want = std.order.min(calls.request_bytes - from, READ)
+            p2p.yamux.send(mut p.c, id, pattern(p.table, n, from, want))?
+        }
+        p.calls[n].at += sent
+        if p.calls[n].at == HEAD + calls.request_bytes {
+            p2p.yamux.close(mut p.c, id)?
+            p.calls[n].sent = Some(now)
+        }
+    }
+    loop {
+        let got = p2p.yamux.recv(mut p.c, id, READ)?
+        let at = p.calls[n].got
+        if list.is_empty(got) {
+            if at != calls.reply_bytes {
+                return Ok(Mismatch)
+            }
+            p.calls[n].done = Some(now)
+            return Ok(Ok)
+        }
+        p.taken += list.len(got)
+        p.calls[n].got += list.len(got)
+        if wrong(p.table, n + 128, at, got) > 0 {
+            return Ok(Mismatch)
+        }
+    }
+}
+
+/// Opens what was asked for, once the connection has room. Bulk streams go before new calls.
+fn admit(mut p: Peer, now: u64) -> Result[(), p2p.yamux.Error] {
+    for i in 0u64 .. list.len(p.sends) {
+        if p.sends[i].state != Asked {
+            continue
+        }
+        match p2p.yamux.open_stream(mut p.c) {
+            Ok(id) => {
+                tap.track(mut p.came, id)
+                p.sends[i].id = id
+                p.sends[i].state = Sending
+                p.sends[i].since = now
+            },
+            Error(Limit) | Error(Blocked) => return Ok(()),
+            Error(e) => return Error(e),
+        }
+    }
+    Ok(())
+}
+
+fn fill(mut p: Peer, now: u64) -> Result[(), p2p.yamux.Error] {
+    for i in 0u64 .. list.len(p.sends) {
+        while p.sends[i].state == Sending {
+            let s = p.sends[i]
+            let left = match s.limit {
+                Some(limit) => limit - s.sent,
+                None => READ,
+            }
+            if s.head == HEAD && left == 0 {
+                if !s.hold {
+                    finish(mut p, i)?
+                }
+                break
+            }
+            let sent = if s.head < HEAD {
+                let head = header(0, s.number)
+                p2p.yamux.send(mut p.c, s.id, list.slice(head, s.head, HEAD))
+            } else {
+                let want = std.order.min(left, READ)
+                p2p.yamux.send(mut p.c, s.id, pattern(p.table, s.number, s.sent, want))
+            }
+            match sent {
+                Ok(n) => {
+                    if s.head < HEAD {
+                        p.sends[i].head += n
+                    } else {
+                        p.sends[i].sent += n
+                        add(mut p.sent_bins, p.bins, now / p.load.bin_ns, s.number, n)
+                    }
+                },
+                Error(Blocked) => break,
+                Error(Reset(_)) => {
+                    p.sends[i].state = Gone
+                    retire(mut p, s.id)?
+                },
+                Error(e) => return Error(e),
+            }
+        }
+        if p.sends[i].state == Closed {
+            match p2p.yamux.release(mut p.c, p.sends[i].id) {
+                Ok(()) => {
+                    p.sends[i].state = Gone
+                    tap.forget(mut p.came, p.sends[i].id)
+                    tap.forget(mut p.went, p.sends[i].id)
+                },
+                Error(Blocked) => (),
+                Error(e) => return Error(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the application: due actions, arrivals, reads, calls and writes.
+pub fn turn(mut p: Peer, now: u64) -> Result[(), p2p.yamux.Error] {
+    mark(mut p, now)
+    while p.next < list.len(p.load.steps) {
+        let s = p.load.steps[p.next]
+        if let Some(number) = s.after {
+            if p.load.client_sends[number] != p.client {
+                list.push(mut p.waits, p.next)
+            }
+        } else if now >= s.at_ns {
+            act(mut p, now, p.next)?
+        } else {
+            break
+        }
+        p.next += 1
+    }
+    if now >= p.load.end_ns && !p.ending {
+        p.ending = true
+        for i in 0u64 .. list.len(p.sends) {
+            finish(mut p, i)?
+        }
+        for i in 0u64 .. list.len(p.receives) {
+            p.receives[i].bps = None
+        }
+    }
+    arrivals(mut p, now)?
+    for i in 0u64 .. list.len(p.receives) {
+        if p.receives[i].opened == None {
+            continue
+        }
+        if p.receives[i].end == Unfinished {
+            mark(mut p, now)
+            read(mut p, now, i)?
+        }
+        let r = p.receives[i]
+        if r.end == Finished || r.end == Left {
+            if let Ok(()) = p2p.yamux.release(mut p.c, r.id) {
+                tap.forget(mut p.came, r.id)
+                tap.forget(mut p.went, r.id)
+            }
+        }
+    }
+    let mut i = 0u64
+    while i < list.len(p.waits) {
+        let row = p.waits[i]
+        if due(p, now, p.load.steps[row]) {
+            act(mut p, now, row)?
+            forget(mut p.waits, i)
+        } else {
+            i += 1
+        }
+    }
+    serve(mut p)?
+    admit(mut p, now)?
+    call(mut p, now)?
+    fill(mut p, now)
+}
+
+/// The next bytes to write. Window updates wait `credit_delay_ns` here when the case asks.
+pub fn output(mut p: Peer, now: u64) -> Result[Option[Bytes], p2p.yamux.Error] {
+    if let Some((at, _)) = deque.front(p.held_back) {
+        if at <= now {
+            let Some((_, frame)) = deque.pop_front(mut p.held_back) else {
+                fail("the front was there")
+            }
+            tap.pass(mut p.went, frame)
+            return Ok(Some(take frame))
+        }
+    }
+    loop {
+        fill(mut p, now)?
+        let Some(take frame) = p2p.yamux.poll_output(mut p.c) else {
+            return Ok(None)
+        }
+        if p.load.credit_delay_ns > 0 && credit_only(frame) {
+            deque.push_back(mut p.held_back, (now + p.load.credit_delay_ns, take frame))
+            continue
+        }
+        tap.pass(mut p.went, frame)
+        return Ok(Some(take frame))
+    }
+}
+
+/// Charges the time since the last look to whatever kept each sender from sending.
+pub fn look(mut p: Peer, now: u64, socket: bool) {
+    for i in 0u64 .. list.len(p.sends) {
+        let s = p.sends[i]
+        match s.cause {
+            Window => {
+                p.sends[i].window_ns += now - s.since
+            },
+            Socket => {
+                p.sends[i].socket_ns += now - s.since
+            },
+            Free => (),
+        }
+        p.sends[i].since = now
+        let wants = s.state == Sending && s.head == HEAD && s.limit != Some(s.sent)
+        let granted = p2p.yamux.WINDOW + tap.flow(p.came, s.id).credit
+        p.sends[i].cause = if !wants {
+            Free
+        } else if s.sent + HEAD == granted {
+            Window
+        } else if socket {
+            Socket
+        } else {
+            Free
+        }
+    }
+}
+
+/// When the application next has something to do without new input.
+pub fn wake(p: Peer, now: u64) -> u64 {
+    let mut at = NEVER
+    if p.next < list.len(p.load.steps) {
+        at = p.load.steps[p.next].at_ns
+    }
+    if !p.ending {
+        at = std.order.min(at, p.load.end_ns)
+    }
+    if let Some(calls) = p.load.calls {
+        if p.client {
+            let next = calls.from_ms * 1000000 + p.call * calls.period_us * 1000
+            if next < calls.to_ms * 1000000 {
+                at = std.order.min(at, next)
+            }
+            for n in p.open_calls {
+                at = std.order.min(at, p.calls[n].due + calls.timeout_ms * 1000000)
+            }
+        }
+    }
+    for r in p.receives {
+        if let Some(bps) = r.bps {
+            if bps > 0 && r.end == Unfinished && !r.leaving && r.received > r.consumed {
+                at = std.order.min(at, now + PACE_NS)
+            }
+        }
+    }
+    if let Some((held, _)) = deque.front(p.held_back) {
+        at = std.order.min(at, held)
+    }
+    std.order.max(at, now)
+}
+
+/// Whether everything the case asks of this peer has happened.
+pub fn finished(p: Peer) -> bool {
+    if !p.ending
+        || (!p.client && !p2p.yamux.draining(p.c))
+        || !deque.is_empty(p.held_back)
+        || p.next < list.len(p.load.steps)
+        || !list.is_empty(p.waits)
+        || !list.is_empty(p.open_calls)
+        || p2p.yamux.active(p.c) > 0 {
+        return false
+    }
+    for s in p.sends {
+        if s.state != Gone {
+            return false
+        }
+    }
+    for r in p.receives {
+        if r.end == Unfinished {
+            return false
+        }
+    }
+    true
+}
+
+/// The client's last word, once it is finished. The server finishes after it.
+pub fn leave(mut p: Peer) -> Result[(), p2p.yamux.Error] {
+    p2p.yamux.go_away(mut p.c)
+}
+
+pub fn facts(take p: Peer, now: u64) -> Facts {
+    let Peer(
+        conn,
+        acted: take acted,
+        sends: take sends,
+        receives: take receives,
+        calls: take calls,
+        served: take served,
+        bins,
+        sent_bins: take sent_bins,
+        consumed_bins: take consumed_bins,
+        held_bins: take held_bins,
+        went: take went,
+        peak_held,
+        ..,
+    ) = take p
+    Facts(
+        conn,
+        acted: take acted,
+        sends: take sends,
+        receives: take receives,
+        calls: take calls,
+        served: take served,
+        bins,
+        sent_bins: take sent_bins,
+        consumed_bins: take consumed_bins,
+        held_bins: take held_bins,
+        updates: went.updates,
+        credit: went.credit,
+        peak_held,
+        end_ns: now,
+    )
+}

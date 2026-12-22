@@ -1,0 +1,88 @@
+/// Counts frames in one direction of the byte stream, apart from the engine under test.
+pub type Tap {
+    header: Bytes,
+    left: u64,
+    id: u32,
+    flows: Map[u32, Flow],
+    total: u64,
+    data: u64,
+    updates: u64,
+    credit: u64,
+}
+
+/// Data bytes and window credit that passed for one stream.
+pub type Flow {
+    data: u64,
+    credit: u64,
+}
+
+pub fn new() -> Tap {
+    Tap(
+        header: list.with_capacity(12),
+        left: 0,
+        id: 0,
+        flows: map.new(),
+        total: 0,
+        data: 0,
+        updates: 0,
+        credit: 0,
+    )
+}
+
+pub fn flow(t: Tap, id: u32) -> Flow {
+    match map.get(t.flows, id) {
+        Some(f) => f,
+        None => Flow(data: 0, credit: 0),
+    }
+}
+
+/// Starts counting a stream this side opened. An arriving SYN starts the others.
+pub fn track(mut t: Tap, id: u32) {
+    map.insert(mut t.flows, id, Flow(data: 0, credit: 0))
+}
+
+pub fn forget(mut t: Tap, id: u32) {
+    let _ = map.remove(mut t.flows, id)
+}
+
+pub fn pass(mut t: Tap, data: Bytes) {
+    let mut at = 0u64
+    t.total += list.len(data)
+    while at < list.len(data) {
+        if t.left > 0 {
+            let n = std.order.min(t.left, list.len(data) - at)
+            if let Some(old) = option.copied(map.get(t.flows, t.id)) {
+                let f = Flow(data: old.data + n, credit: old.credit)
+                map.insert(mut t.flows, t.id, f)
+                t.data += n
+            }
+            t.left -= n
+            at += n
+            continue
+        }
+        let n = std.order.min(12 - list.len(t.header), list.len(data) - at)
+        list.append(mut t.header, list.slice(data, at, at + n))
+        at += n
+        if list.len(t.header) < 12 {
+            return
+        }
+        let kind = t.header[1]
+        let value: u64 = int.widen((list.word_be(t.header, 8) : u32))
+        t.id = list.word_be(t.header, 4)
+        let syn = kind < 2 && t.header[3] % 2 == 1
+        list.clear(mut t.header)
+        if syn {
+            track(mut t, t.id)
+        }
+        if kind == 0 {
+            t.left = value
+        } else if kind == 1 && value > 0 {
+            if let Some(old) = option.copied(map.get(t.flows, t.id)) {
+                let f = Flow(data: old.data, credit: old.credit + value)
+                map.insert(mut t.flows, t.id, f)
+            }
+            t.updates += 1
+            t.credit += value
+        }
+    }
+}
