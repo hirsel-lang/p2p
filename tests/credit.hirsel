@@ -723,15 +723,18 @@ fn one_slow_round_does_not_end_fast_growth() {
 @test
 fn a_window_settles_at_what_the_path_carries() {
     let carries = 1048576u64
-    let (mut c, mut p) = far(1)
-    for n in 0u64 .. 80 {
-        // What does not fit the path waits in its queue.
-        let rtt = 150000 * std.order.max(p.streams[0].credit, carries) / carries
-        yamux.path(mut c, int.narrow(rtt), 150000)
-        trips(mut c, mut p, [0], 1)
-        if n >= 16 {
-            assert(p.streams[0].credit <= carries / 4 * 5)
-            assert(p.streams[0].credit >= carries / 4 * 3)
+    // Traffic can slow every round trip a little, however short the window.
+    for usual in [150000u64, 157500u64] {
+        let (mut c, mut p) = far(1)
+        for n in 0u64 .. 80 {
+            // What does not fit the path waits in its queue.
+            let rtt = usual * std.order.max(p.streams[0].credit, carries) / carries
+            yamux.path(mut c, int.narrow(rtt), 150000)
+            trips(mut c, mut p, [0], 1)
+            if n >= 16 {
+                assert(p.streams[0].credit <= carries / 4 * 5)
+                assert(p.streams[0].credit >= carries / 4 * 3)
+            }
         }
     }
 }

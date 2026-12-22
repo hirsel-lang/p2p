@@ -113,6 +113,8 @@ pub opaque type Connection {
     part: u64,
     /// Round-trip time since a small stream last read, at most `CALM`.
     calm: u64,
+    /// The usual round trip while nothing is lent, 0 before the first.
+    plain: u64,
 }
 
 fn storage(n: u64) -> u64 {
@@ -217,6 +219,7 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         backoff: 1,
         part: 1,
         calm: CALM,
+        plain: 0,
     ))
 }
 

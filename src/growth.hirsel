@@ -87,8 +87,11 @@ fn probe(mut c: Connection) -> Option[Bytes] {
 /// Ends a round. A stream that read most of its window in one round trip was held back by it.
 /// It doubles until the carrier shows a queue, then grows by a 32nd, a 16th and so on back to
 /// doubling: one slow round costs little, and a full path is not overrun by much. A queue instead
-/// limits each stream to what it would have read at the quickest round trip. While no small stream
-/// would wait behind it, a longer path may queue twice as much, and growth slows down less.
+/// limits each stream to what it would have read without it.
+///
+/// The first 256 KiB of a stream already slow a longer path a little. That is no reason to stay
+/// short, because only what a loan adds goes away with it. Small streams would wait behind that
+/// too, so near them only the quickest round trip counts.
 fn ended(mut c: Connection) {
     c.probe = Idle
     if c.rtt == 0 {
@@ -106,12 +109,23 @@ fn ended(mut c: Connection) {
     c.calm = calm
     // On a shorter path the fixed allowance decides.
     let loose = calm == CALM && c.least / 32 > 300
-    let slack = if loose {
-        c.least / 16
-    } else {
-        std.order.max(c.least / 32, 300)
+    let slack = std.order.max(c.least / 32, 300)
+    if c.spare == c.pool {
+        c.plain = if c.plain == 0 {
+            c.rtt
+        } else {
+            (c.plain * 7 + c.rtt) / 8
+        }
+        if c.rtt > c.least + slack {
+            c.part = std.order.max(c.part, 8)
+        }
     }
-    let clear = c.rtt <= c.least + slack
+    let usual = if loose {
+        std.order.min(std.order.max(c.plain, c.least), c.least + c.least / 8)
+    } else {
+        c.least
+    }
+    let clear = c.rtt <= usual + slack
     if !clear {
         c.part = if loose {
             8
@@ -130,7 +144,7 @@ fn ended(mut c: Connection) {
             continue
         }
         if !clear {
-            let needed = int.saturating_sub(turned * c.least / c.rtt, WINDOW)
+            let needed = int.saturating_sub(turned * usual / c.rtt, WINDOW)
             c.streams[i].keep = std.order.min(share, needed)
             continue
         }
