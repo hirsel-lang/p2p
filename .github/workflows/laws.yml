@@ -73,6 +73,7 @@ jobs:
         local/mixed@1/laws/cpu_time_is_read_past_the_programs_name
         local/mixed@1/laws/only_a_whole_capture_is_counted
         local/mixed@1/laws/unread_streams_do_not_stop_a_read_one
+        hirsel.ai/p2p@1/streams/streams_opened_after_one_leaves_finish_in_order
       floors: '{". --grant Tasks":44,"tools/mixed --grant Tasks":1}'
       corpus: |-
         . --grant Tasks --exact hirsel.ai/p2p@1/vectors/addresses
