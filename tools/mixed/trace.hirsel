@@ -216,9 +216,9 @@ fn kernel_send(samples: List[carrier.Sample]) -> Option[u64] {
     most
 }
 
-fn buffers(mut b: std.json.Builder, key: String, r: carrier.Report, slots: u64) {
+fn buffers(mut b: std.json.Builder, key: String, r: carrier.Report, promised: u64) {
     std.json.builder_field_object(mut b, key)
-    std.json.builder_field_u64(mut b, "reserved", slots * p2p.yamux.WINDOW)
+    std.json.builder_field_u64(mut b, "reserved", promised)
     std.json.builder_field_u64(mut b, "held", r.facts.peak_held)
     std.json.builder_field_null(mut b, "metadata")
     std.json.builder_field_null(mut b, "send_queue")
@@ -279,7 +279,15 @@ fn stream(mut b: std.json.Builder, r: Run, number: u64) {
     std.json.end_object(mut b)
 }
 
+/// The streams the engine admits, and the most receive credit it can have promised at once.
+fn limits(load: scenario.Load) -> Result[(u64, u64), p2p.yamux.Error] {
+    let slots = p2p.yamux.capacity(p2p.yamux.new(true, peer.funds(load)?, load.slots)?)
+    let own = slots * p2p.yamux.WINDOW
+    Ok((slots, std.order.max(own, option.unwrap_or(load.budget, own))))
+}
+
 pub fn render(r: Run) -> String {
+    let (slots, promised) = result.unwrap(limits(r.load))
     let mut b = std.json.builder_with_capacity(1048576)
     std.json.begin_object(mut b)
     std.json.builder_field_str(mut b, "schema", "hirsel.perf.mixed.trace/1")
@@ -308,7 +316,7 @@ pub fn render(r: Run) -> String {
     std.json.builder_field_object(mut b, "limits")
     std.json.builder_field_u64(mut b, "stream_window", p2p.yamux.WINDOW)
     std.json.builder_field_null(mut b, "connection_window")
-    std.json.builder_field_u64(mut b, "max_streams", r.load.slots)
+    std.json.builder_field_u64(mut b, "max_streams", slots)
     std.json.end_object(mut b)
     std.json.builder_field_opt_u64(mut b, "receive_budget_bytes", r.load.budget)
     std.json.builder_field_u64(mut b, "end_us", end_us(r))
@@ -353,8 +361,8 @@ pub fn render(r: Run) -> String {
     std.json.builder_field_opt_u64(mut b, "small_packets", small)
     std.json.end_object(mut b)
     std.json.builder_field_object(mut b, "buffers")
-    buffers(mut b, "client", r.client, r.load.slots)
-    buffers(mut b, "server", r.server, r.load.slots)
+    buffers(mut b, "client", r.client, promised)
+    buffers(mut b, "server", r.server, promised)
     std.json.end_object(mut b)
     if r.client.cpu_us == None && r.server.cpu_us == None {
         std.json.builder_field_null(mut b, "cpu_us")

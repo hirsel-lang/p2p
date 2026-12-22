@@ -136,9 +136,13 @@ const PACE_NS: u64 = 1000000
 /// How much unused allowance a paced reader keeps.
 const BURST_NS: u64 = 5000000
 
+/// The engine's budget: the case's own, or what its streams need if that is more.
+pub fn funds(load: scenario.Load) -> Result[u64, p2p.yamux.Error] {
+    Ok(std.order.max(option.unwrap_or(load.budget, 0), p2p.yamux.reservation(load.slots)?))
+}
+
 pub fn new(client: bool, conn: u64, load: scenario.Load) -> Result[Peer, p2p.yamux.Error] {
-    let budget = p2p.yamux.reservation(load.slots)?
-    let mut c = p2p.yamux.new(client, budget, load.slots)?
+    let mut c = p2p.yamux.new(client, funds(load)?, load.slots)?
     let mut table: Bytes = list.with_capacity(READ + 251)
     for i in 0u64 .. READ + 251 {
         list.push(mut table, int.narrow((13 * i + 19) % 251))

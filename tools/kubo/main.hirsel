@@ -289,16 +289,20 @@ fn connect(
     we_dial: bool,
 ) -> Result[(link.Link, Option[Call]), String] waits {
     let until = after(k.clock, 20)
+    let slots = MANY + 8
+    let budget = p2p.yamux.reservation(slots) ?=> |e| link.why(e)
+    // Enough past the streams' own for windows to grow.
+    let budget = budget + 8 * MIB
     if we_dial {
         let s = host.connect(k.n, k.swarm, until)
             ?=> |e| "cannot reach the swarm address: \(link.net_why(e))"
-        return Ok((link.start(take s, true, me, MANY + 8, until)?, None))
+        return Ok((link.start(take s, true, me, slots, budget, until)?, None))
     }
     let (take l, at) = host.listen(k.n, std.net.localhost(0), 1) ?=> |_| "cannot listen"
     let mut listener = take l
     let c = call(k, "swarm/connect?arg=/ip4/127.0.0.1/tcp/\(at.port)/p2p/\(name)")?
     let (take s, _) = host.accept(mut listener, after(k.clock, 5)) ?=> |_| "Kubo did not dial"
-    Ok((link.start(take s, false, me, MANY + 8, until)?, Some(take c)))
+    Ok((link.start(take s, false, me, slots, budget, until)?, Some(take c)))
 }
 
 type Run {

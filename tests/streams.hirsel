@@ -92,6 +92,24 @@ fn funded_admission() {
         assert(yamux.poll_output(mut large) != None)
     }
     assert(yamux.active(large) == 256 && yamux.open_stream(mut large) == Error(Limit))
+    // Below 4 MiB every stream that fits is promised. From there on loans come first, except in an
+    // exact reservation.
+    let ten = result.unwrap(yamux.reservation(10))
+    let twenty = result.unwrap(yamux.reservation(20))
+    for (
+        budget,
+        streams,
+    ) in [
+        (524288u64, 1u64),
+        (2097152u64, 7u64),
+        (4194303u64, 14u64),
+        (4194304u64, 12u64),
+        (16777216u64, 48u64),
+        (ten, 10u64),
+        (twenty, 20u64),
+    ] {
+        assert(yamux.capacity(result.unwrap(yamux.new(true, budget, 1))) == streams)
+    }
 }
 
 @test

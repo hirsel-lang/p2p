@@ -3,27 +3,98 @@ pub const WINDOW: u64 = 262144
 pub const QUANTUM: u64 = 16384
 
 /// A stream's receive budget. `credit` is what the peer may still send, `buffered` is unread and
-/// `consumed` is read but not yet returned. These and the body still arriving add up to `WINDOW`.
+/// `consumed` is read but not yet returned. These and the body still arriving add up to `WINDOW`
+/// and the `extra` on loan.
 type Window {
     credit: u64,
     buffered: u64,
     consumed: u64,
+    extra: u64,
 }
 
 fn whole() -> Window {
-    Window(credit: WINDOW, buffered: 0, consumed: 0)
+    Window(credit: WINDOW, buffered: 0, consumed: 0, extra: 0)
+}
+
+/// Storage a loan takes beside its bytes. Unread bytes can start and end inside a block, which costs
+/// up to two more, and the table of blocks fits in a third.
+const LOAN: u64 = 49152
+
+/// Lends `more` of the `spare` storage. The peer hears of it with the next update.
+fn lend(w: Window, spare: u64, more: u64) -> Option[(Window, u64)] {
+    if more == 0 {
+        return None
+    }
+    let cost = if w.extra == 0 {
+        more + LOAN
+    } else {
+        more
+    }
+    match int.checked_sub(spare, cost) {
+        Some(
+            rest,
+        ) => Some((
+            Window(
+                credit: w.credit,
+                buffered: w.buffered,
+                consumed: w.consumed + more,
+                extra: w.extra + more,
+            ),
+            rest,
+        )),
+        None => None,
+    }
+}
+
+/// Ends `back` of a loan. Only consumed bytes can pay for it: credit that was sent stays with the
+/// peer.
+fn withhold(w: Window, spare: u64, back: u64) -> Option[(Window, u64)] {
+    if back == 0 {
+        return None
+    }
+    let Some(consumed) = int.checked_sub(w.consumed, back) else {
+        return None
+    }
+    let Some(extra) = int.checked_sub(w.extra, back) else {
+        return None
+    }
+    let freed = if extra == 0 {
+        back + LOAN
+    } else {
+        back
+    }
+    Some((
+        Window(credit: w.credit, buffered: w.buffered, consumed: consumed, extra: extra),
+        spare + freed,
+    ))
+}
+
+/// The spare storage once a stream has left with its loan.
+fn reclaim(w: Window, spare: u64) -> u64 {
+    if w.extra == 0 {
+        spare
+    } else {
+        spare + w.extra + LOAN
+    }
 }
 
 /// Commits credit to a body of `n` bytes. `None` is a peer that exceeded its window.
 fn admit(w: Window, n: u64) -> Option[Window] {
     match int.checked_sub(w.credit, n) {
-        Some(credit) => Some(Window(credit: credit, buffered: w.buffered, consumed: w.consumed)),
+        Some(
+            credit,
+        ) => Some(Window(
+            credit: credit,
+            buffered: w.buffered,
+            consumed: w.consumed,
+            extra: w.extra,
+        )),
         None => None,
     }
 }
 
 fn arrive(w: Window, n: u64) -> Window {
-    Window(credit: w.credit, buffered: w.buffered + n, consumed: w.consumed)
+    Window(credit: w.credit, buffered: w.buffered + n, consumed: w.consumed, extra: w.extra)
 }
 
 /// Reads up to `limit` bytes and says how many.
@@ -31,9 +102,17 @@ fn read(w: Window, limit: u64) -> (Window, u64) {
     match int.checked_sub(w.buffered, limit) {
         Some(
             rest,
-        ) => (Window(credit: w.credit, buffered: rest, consumed: w.consumed + limit), limit),
+        ) => (
+            Window(credit: w.credit, buffered: rest, consumed: w.consumed + limit, extra: w.extra),
+            limit,
+        ),
         None => (
-            Window(credit: w.credit, buffered: 0, consumed: w.consumed + w.buffered),
+            Window(
+                credit: w.credit,
+                buffered: 0,
+                consumed: w.consumed + w.buffered,
+                extra: w.extra,
+            ),
             w.buffered,
         ),
     }
@@ -41,7 +120,7 @@ fn read(w: Window, limit: u64) -> (Window, u64) {
 
 /// Drops the unread bytes of a stream that is being reset. Their credit is never returned.
 fn discard(w: Window) -> Window {
-    Window(credit: w.credit, buffered: 0, consumed: w.consumed)
+    Window(credit: w.credit, buffered: 0, consumed: w.consumed, extra: w.extra)
 }
 
 /// Returns the consumed bytes to the peer and says how many go on the wire. `None` is less than a
@@ -51,7 +130,10 @@ fn grant(w: Window) -> Option[(Window, u64)] {
     if w.consumed < QUANTUM {
         return None
     }
-    Some((Window(credit: w.credit + w.consumed, buffered: w.buffered, consumed: 0), w.consumed))
+    Some((
+        Window(credit: w.credit + w.consumed, buffered: w.buffered, consumed: 0, extra: w.extra),
+        w.consumed,
+    ))
 }
 
 /// Takes credit for as many of `offered` bytes as fit beside `queued` ones, and says how many.

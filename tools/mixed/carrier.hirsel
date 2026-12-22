@@ -147,6 +147,9 @@ pub fn socket(take job: Job) -> Result[Report, String] waits {
         if now > limit {
             return Error("streams were still open when the tail ended")
         }
+        if let Ok(i) = host.shared_info(shared, KEY) {
+            p2p.yamux.path(mut p.c, i.rtt_us, option.unwrap_or(i.min_rtt_us, 0))
+        }
         let mut more = true
         let mut ended = false
         for _ in 0u64 .. TAKES {

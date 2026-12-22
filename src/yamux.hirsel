@@ -38,7 +38,13 @@ type Stream {
     pending: bool,
     rx: Bytes,
     head: u64,
+    /// Unread bytes past a full `rx`, in blocks of `QUANTUM`. The first `gone` have moved there.
+    over: Deque[Bytes],
+    gone: u64,
     window: Window,
+    /// Bytes read in this round, and the most of a loan to keep.
+    turned: u64,
+    keep: u64,
     remote_fin: bool,
     tx: Bytes,
     available: u64,
@@ -74,6 +80,16 @@ pub opaque type Connection {
     failure: bool,
     waiting: Option[u32],
     pong: Option[u32],
+    /// Storage for loans, in all and unlent, and the longest loan so far.
+    pool: u64,
+    spare: u64,
+    longest: u64,
+    rtt: u64,
+    least: u64,
+    probe: Probe,
+    probes: u32,
+    backoff: u64,
+    queued: bool,
 }
 
 fn storage(n: u64) -> u64 {
@@ -98,14 +114,26 @@ pub fn reservation(count: u64) -> Result[u64, Error] {
     )
 }
 
-pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Error] {
+fn fitting(budget: u64) -> Result[u64, Error] {
     let mut slots = 0u64
     while slots < 256 && reservation(slots + 1)? <= budget {
         slots += 1
     }
+    Ok(slots)
+}
+
+/// Funds as many streams as `budget` reserves. From 4 MiB up, 3/16 of it but at most 3 MiB is first
+/// set aside for loans, unless it is exactly a `reservation`.
+pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Error] {
+    let mut slots = fitting(budget)?
+    if reservation(slots)? != budget {
+        slots = fitting(budget - aside(budget))?
+    }
     if slots == 0 || pending_max == 0 || pending_max > 256 {
         return Error(Limit)
     }
+    let blocks = (budget - reservation(slots)?) / storage(QUANTUM)
+    let pool = std.order.min(blocks, REACH / QUANTUM) * QUANTUM
     Ok(Connection(
         client: client,
         slots: slots,
@@ -131,6 +159,15 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         failure: false,
         waiting: None,
         pong: None,
+        pool: pool,
+        spare: pool,
+        longest: 0,
+        rtt: 0,
+        least: 0,
+        probe: Idle,
+        probes: 0x79616d75,
+        backoff: 1,
+        queued: false,
     ))
 }
 
@@ -212,7 +249,11 @@ fn add(mut c: Connection, id: u32, inbound: bool) {
             pending: true,
             rx: [],
             head: 0,
+            over: deque.new(),
+            gone: 0,
             window: whole(),
+            turned: 0,
+            keep: 0,
             remote_fin: false,
             tx: [],
             available: WINDOW,
@@ -234,6 +275,7 @@ fn find(c: Connection, id: u32) -> Result[u64, Error] {
 }
 
 fn remove(mut c: Connection, i: u64) {
+    c.spare = reclaim(c.streams[i].window, c.spare)
     let last = active(c) - 1
     if i != last {
         list.swap(mut c.streams, i, last)
@@ -409,12 +451,16 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
         }
         return Some(packet(h.kind, h.flags, h.id, h.value, []))
     }
+    if let Some(take out) = probe(mut c) {
+        return Some(take out)
+    }
     let count = active(c)
     for k in 0u64 .. count {
         let i = (c.credited + k) % count
         if abandoned(c, i) || c.streams[i].remote_fin || c.streams[i].reset != None {
             continue
         }
+        settle(mut c, i)
         if let Some((window, delta)) = grant(c.streams[i].window) {
             c.streams[i].window = window
             c.credited = i + 1

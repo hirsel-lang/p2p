@@ -23,6 +23,9 @@ pub type Link {
 
 const KEY: u64 = 1
 
+/// What the README says all streams together may borrow.
+pub const LOANS: u64 = 3145728
+
 const ROOM: u64 = 65536
 
 const TAKES: u64 = 32
@@ -149,6 +152,7 @@ pub fn start(
     dialer: bool,
     me: Identity,
     slots: u64,
+    budget: u64,
     until: Until,
 ) -> Result[Link, String] waits {
     let (take r, take w) = net.split(take s)
@@ -157,7 +161,6 @@ pub fn start(
     let peer = exchange(mut h, me)?
     choose(mut h, dialer, p2p.yamux.PROTOCOL)?
     let Raw(r: take reader, w: take writer, left: take left, until: _) = take h
-    let budget = p2p.yamux.reservation(slots) ?=> |e| why(e)
     let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(1)
     let Ok(take opened) = host.shared_receive(notes, KEY) else {
         return Error("no shared receive")
@@ -193,6 +196,9 @@ fn arrive(mut l: Link, data: Bytes) -> Result[(), String] {
 /// Moves what the socket and the engine have now. Waits for the peer if told to and nothing moved.
 pub fn turn(mut l: Link, wait: bool) -> Result[(), String] waits {
     let mut moved = false
+    if let Ok(i) = host.shared_info(l.shared, KEY) {
+        p2p.yamux.path(mut l.c, i.rtt_us, option.unwrap_or(i.min_rtt_us, 0))
+    }
     for _ in 0u64 .. TAKES {
         let mut input = replace(mut l.input, [])
         list.clear(mut input)

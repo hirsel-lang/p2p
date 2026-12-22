@@ -131,6 +131,8 @@ fn flush(mut io: Link, mut c: p2p.yamux.Connection) waits {
 }
 
 fn split(mut io: Link, mut c: p2p.yamux.Connection, n: u64) waits {
+    let i = result.unwrap(net.read_info(io.r))
+    p2p.yamux.path(mut c, i.rtt_us, option.unwrap_or(i.min_rtt_us, 0))
     for i in 0u64 .. n {
         result.unwrap(p2p.yamux.feed(mut c, read(mut io, 1)))
     }

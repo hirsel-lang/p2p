@@ -1,0 +1,157 @@
+/// Bytes a loan can be made of. Credit past the peer's socket buffer lets bulk fill it, and small
+/// calls then wait behind the bulk.
+const REACH: u64 = 3145728
+
+type Probe: key = Idle | Due | Sent(u32)
+
+/// How much of `budget` is set aside for loans instead of promised to streams.
+fn aside(budget: u64) -> u64 {
+    if budget < 4194304 {
+        0
+    } else {
+        std.order.min(REACH, budget / 16 * 3)
+    }
+}
+
+/// Says how long a round trip on the carrier takes now and took at its quickest, in microseconds.
+/// Call it with fresh values, such as the kernel's for a TCP connection, before `feed`. Streams
+/// then borrow spare budget while a longer window moves more bytes and the carrier builds no
+/// queue. Without a call, or while either value is 0, no window grows past `WINDOW`.
+pub fn path(mut c: Connection, rtt_us: u32, min_rtt_us: u32) {
+    c.rtt = if min_rtt_us == 0 {
+        0
+    } else {
+        int.widen(rtt_us)
+    }
+    c.least = std.order.min(c.rtt, int.widen(min_rtt_us))
+}
+
+fn size(w: Window) -> u64 {
+    WINDOW + w.extra
+}
+
+/// The most that can still be lent to a stream.
+fn room(c: Connection, w: Window) -> u64 {
+    if w.extra == 0 {
+        int.saturating_sub(c.spare, LOAN)
+    } else {
+        c.spare
+    }
+}
+
+/// Counts `n` read bytes and starts a round once they show that the window may be too small, or
+/// that a loan is worth another look.
+fn noted(mut c: Connection, i: u64, n: u64) {
+    // A peer that never answers leaves a round open for good.
+    c.streams[i].turned = std.order.min(c.streams[i].turned + n, 0xffffffff)
+    let s = c.streams[i]
+    let size = size(s.window)
+    if c.rtt == 0
+        || c.probe != Idle
+        || s.remote_fin
+        || s.turned < size / 2 * c.backoff
+        || (s.window.extra == 0 && room(c, s.window) < QUANTUM)
+        || s.window.buffered > size / 4 {
+        return
+    }
+    c.probe = Due
+}
+
+/// The ping that times a round. One is outstanding at most, and none once the peer has ended the
+/// session, so it needs no place in the bounded control queue.
+fn probe(mut c: Connection) -> Option[Bytes] {
+    if c.probe != Due || c.received_away {
+        return None
+    }
+    c.probes = int.wrapping_add(c.probes, 1)
+    if c.waiting == Some(c.probes) {
+        c.probes = int.wrapping_add(c.probes, 1)
+    }
+    c.probe = Sent(c.probes)
+    for i in 0u64 .. active(c) {
+        c.streams[i].turned = 0
+    }
+    Some(packet(2, SYN, 0, c.probes, []))
+}
+
+/// Ends a round. A stream that read most of its window in one round trip was held back by it.
+/// It doubles until the carrier first shows a queue, then grows by a 32nd. A queue instead limits
+/// each stream to what it would have read at the quickest round trip.
+fn ended(mut c: Connection) {
+    c.probe = Idle
+    if c.rtt == 0 {
+        return
+    }
+    let clear = c.rtt <= c.least + std.order.max(c.least / 32, 300)
+    c.queued = c.queued || !clear
+    let mut busy = 0u64
+    for s in c.streams {
+        if s.turned >= WINDOW / 4 {
+            busy += 1
+        }
+    }
+    busy = std.order.max(busy, 1)
+    let share = std.order.min(int.saturating_sub(REACH / busy, WINDOW), c.pool / busy)
+    let mut grew = false
+    for i in 0u64 .. active(c) {
+        let turned = replace(mut c.streams[i].turned, 0)
+        let window = c.streams[i].window
+        let size = size(window)
+        if c.streams[i].remote_fin || c.streams[i].reset != None {
+            continue
+        }
+        if !clear {
+            let needed = int.saturating_sub(turned * c.least / c.rtt, WINDOW)
+            c.streams[i].keep = std.order.min(share, needed)
+            continue
+        }
+        if window.extra > share {
+            c.streams[i].keep = share
+            continue
+        }
+        if turned < size / 4 * 3 || window.buffered > size / 4 {
+            continue
+        }
+        let step = if c.queued {
+            std.order.max(size / 32, QUANTUM)
+        } else {
+            size
+        }
+        let more = std.order.min(std.order.min(step, share - window.extra), room(c, window))
+        if more < QUANTUM {
+            continue
+        }
+        let Some((window, spare)) = lend(window, c.spare, more) else {
+            continue
+        }
+        c.streams[i].window = window
+        c.streams[i].keep = window.extra
+        c.spare = spare
+        c.longest = std.order.max(c.longest, window.extra)
+        grew = true
+    }
+    c.backoff = if grew || !clear {
+        1
+    } else {
+        std.order.min(c.backoff * 2, 8)
+    }
+}
+
+/// Keeps back read bytes of a stream that holds more than it should, or whose reader has fallen
+/// behind.
+fn settle(mut c: Connection, i: u64) {
+    let w = c.streams[i].window
+    let over = if w.buffered > size(w) / 2 {
+        w.extra
+    } else {
+        int.saturating_sub(w.extra, c.streams[i].keep)
+    }
+    let Some((window, spare)) = withhold(w, c.spare, std.order.min(over, w.consumed)) else {
+        return
+    }
+    if window.extra == 0 {
+        c.streams[i].over = deque.new()
+    }
+    c.streams[i].window = window
+    c.spare = spare
+}

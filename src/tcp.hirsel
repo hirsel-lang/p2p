@@ -18,6 +18,13 @@ pub fn flush(
     Ok(())
 }
 
+/// The kernel's round trips decide how far windows grow. A carrier that has none just gets no growth.
+fn measure(mut c: yamux.Connection, r: ReadHalf) waits {
+    if let Ok(i) = net.read_info(r) {
+        yamux.path(mut c, i.rtt_us, option.unwrap_or(i.min_rtt_us, 0))
+    }
+}
+
 pub fn pump(
     mut c: yamux.Connection,
     mut r: ReadHalf,
@@ -34,6 +41,7 @@ pub fn pump(
         Error(_) => return Error(lost(mut c)),
         Ok(_) => (),
     }
+    measure(mut c, r)
     let received = yamux.feed(mut c, input)
     flush(mut c, mut w, until)?
     received

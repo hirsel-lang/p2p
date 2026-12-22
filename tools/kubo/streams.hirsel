@@ -186,7 +186,7 @@ fn negotiate(
 
 fn settled(l: link.Link, id: u32) -> Result[(), String] {
     let held = link.theirs(l, id)
-    if held + p2p.yamux.QUANTUM <= p2p.yamux.WINDOW || held > p2p.yamux.WINDOW {
+    if held + p2p.yamux.QUANTUM <= p2p.yamux.WINDOW || held > p2p.yamux.WINDOW + link.LOANS {
         return Error("stream \(id): the peer has \(held) bytes of credit after we read everything")
     }
     let back = link.ours(l, id)

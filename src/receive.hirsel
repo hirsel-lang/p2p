@@ -1,16 +1,63 @@
-fn store(mut s: Stream, data: Bytes) {
-    if list.is_empty(s.rx) {
-        s.rx = list.with_capacity(WINDOW)
-        list.fill(mut s.rx, WINDOW, 0)
-    }
-    let tail = (s.head + s.window.buffered) % WINDOW
+/// Copies `data` to the ring behind `held` unread bytes.
+fn put(mut s: Stream, held: u64, data: Bytes) {
+    let tail = (s.head + held) % WINDOW
     let n = list.len(data)
     let first = std.order.min(n, WINDOW - tail)
     list.copy_from_slice(mut s.rx, tail, list.slice(data, 0, first))
     if first < n {
         list.copy_from_slice(mut s.rx, 0, list.slice(data, first, n))
     }
+}
+
+/// Keeps bytes as they arrive. Only those past a full ring take blocks, so an announced length
+/// costs nothing.
+fn store(mut s: Stream, data: Bytes) {
+    if list.is_empty(s.rx) {
+        s.rx = list.with_capacity(WINDOW)
+        list.fill(mut s.rx, WINDOW, 0)
+    }
+    let n = list.len(data)
+    let held = std.order.min(s.window.buffered, WINDOW)
+    let mut at = std.order.min(n, WINDOW - held)
+    put(mut s, held, list.slice(data, 0, at))
+    if at < n && deque.capacity(s.over) == 0 {
+        s.over = deque.with_capacity(REACH / QUANTUM)
+    }
+    while at < n {
+        let partly = match deque.back(s.over) {
+            Some(block) => list.len(block) < QUANTUM,
+            None => false,
+        }
+        let mut block: Bytes = if partly {
+            option.unwrap(deque.pop_back(mut s.over))
+        } else {
+            list.with_capacity(QUANTUM)
+        }
+        let k = std.order.min(n - at, QUANTUM - list.len(block))
+        list.append(mut block, list.slice(data, at, at + k))
+        deque.push_back(mut s.over, take block)
+        at += k
+    }
     s.window = arrive(s.window, n)
+}
+
+/// Moves up to `n` bytes from the blocks to the ring behind `held` unread ones.
+fn refill(mut s: Stream, held: u64, n: u64) {
+    let mut moved = 0u64
+    while moved < n {
+        let Some(take block) = deque.pop_front(mut s.over) else {
+            return
+        }
+        let gone = s.gone
+        let k = std.order.min(n - moved, list.len(block) - gone)
+        put(mut s, held + moved, list.slice(block, gone, gone + k))
+        moved += k
+        s.gone = 0
+        if gone + k < list.len(block) {
+            s.gone = gone + k
+            deque.push_front(mut s.over, take block)
+        }
+    }
 }
 
 pub fn recv(mut c: Connection, id: u32, max_bytes: u64) -> Result[Bytes, Error] {
@@ -22,15 +69,20 @@ pub fn recv(mut c: Connection, id: u32, max_bytes: u64) -> Result[Bytes, Error] 
     if n == 0 && !c.streams[i].remote_fin {
         return Error(Blocked)
     }
-    let head = c.streams[i].head
-    let first = std.order.min(n, WINDOW - head)
     let mut out: Bytes = list.with_capacity(n)
-    list.append(mut out, list.slice(c.streams[i].rx, head, head + first))
-    if n > first {
-        list.append(mut out, list.slice(c.streams[i].rx, 0, n - first))
+    let mut held = std.order.min(c.streams[i].window.buffered, WINDOW)
+    while list.len(out) < n {
+        let head = c.streams[i].head
+        let k = std.order.min(n - list.len(out), held)
+        let first = std.order.min(k, WINDOW - head)
+        list.append(mut out, list.slice(c.streams[i].rx, head, head + first))
+        list.append(mut out, list.slice(c.streams[i].rx, 0, k - first))
+        c.streams[i].head = (head + k) % WINDOW
+        refill(mut c.streams[i], held - k, k)
+        held = std.order.min(c.streams[i].window.buffered - list.len(out), WINDOW)
     }
     c.streams[i].window = window
-    c.streams[i].head = (head + n) % WINDOW
+    noted(mut c, i, n)
     Ok(take out)
 }
 
@@ -42,7 +94,9 @@ fn session(mut c: Connection, h: Header) -> Result[(), Error] {
         if h.flags == SYN {
             enqueue(mut c, 2, ACK, 0, h.value)?
         } else if h.flags == ACK {
-            if c.waiting == Some(h.value) {
+            if c.probe == Sent(h.value) {
+                ended(mut c)
+            } else if c.waiting == Some(h.value) {
                 c.pong = c.waiting
                 c.waiting = None
             }
@@ -72,7 +126,13 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
     }
     let n: u64 = int.widen(h.value)
     if h.kind == 0 {
-        if n > WINDOW || (rst && n != 0) {
+        // `admit` holds a live stream to its own credit. A dropped one may still have had a loan.
+        let most = if syn {
+            WINDOW
+        } else {
+            WINDOW + c.longest
+        }
+        if n > most || (rst && n != 0) {
             return Error(Protocol)
         }
         c.left = n
@@ -102,6 +162,7 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
             c.streams[i].reset = Some(h.value)
             c.streams[i].pending = false
             c.streams[i].rx = []
+            c.streams[i].over = deque.new()
             c.streams[i].tx = []
             c.streams[i].window = discard(c.streams[i].window)
         }
