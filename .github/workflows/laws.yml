@@ -30,6 +30,7 @@ jobs:
         hirsel.ai/p2p@1/credit/a_window_settles_at_what_the_path_carries
         hirsel.ai/p2p@1/credit/a_window_shrinks_with_a_queue_and_grows_again_without
         hirsel.ai/p2p@1/credit/credit_is_conserved_on_the_wire
+        hirsel.ai/p2p@1/credit/ended_streams_with_64_kib_unread_leave_room
         hirsel.ai/p2p@1/credit/one_slow_round_does_not_end_fast_growth
         hirsel.ai/p2p@1/credit/windows_stay_short_without_cause
         hirsel.ai/p2p@1/driver/a_stream_behind_an_ended_one_has_a_place

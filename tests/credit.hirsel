@@ -625,6 +625,38 @@ fn a_stopped_reader_with_a_long_window_costs_the_others_nothing() {
     assert(result.is_err(yamux.feed(mut c, header(0, 0, p.streams[0].id, 1))))
 }
 
+fn opens(mut c: yamux.Connection, id: u32) -> bool {
+    result.unwrap(yamux.feed(mut c, header(1, 1, id, 0)))
+    yamux.accept_stream(mut c) == Ok(id)
+}
+
+/// The peer sends 16 KiB on each of four streams, in two parts, and ends them behind one another. The
+/// reader has seen none of it.
+@test
+fn ended_streams_with_64_kib_unread_leave_room() {
+    let mut c = result.unwrap(yamux.new(false, 16777216, 64))
+    let slots = yamux.capacity(c)
+    let half = yamux.QUANTUM / 2
+    let half_body: Bytes = list.slice(peer(c, 16777216).pattern, 0, half)
+    let mut next = 1u32
+    for _ in 0u64 .. slots {
+        assert(opens(mut c, next))
+        next += 2
+    }
+    for k in 0u32 .. 5 {
+        let ended = 2 * k + 1
+        assert(yamux.close(mut c, ended) == Ok(()))
+        while let Some(_) = yamux.poll_output(mut c) {}
+        for flags in [0u16, 4u16] {
+            result.unwrap(yamux.feed(mut c, header(0, flags, ended, half)))
+            result.unwrap(yamux.feed(mut c, half_body))
+        }
+        // The fifth is past the 64 KiB.
+        assert(opens(mut c, next) == (k < 4))
+        next += 2
+    }
+}
+
 @test
 fn a_loan_comes_back_however_its_stream_ends() {
     // 0: the peer resets, 1: we reset, 2: both close, 3: the reader falls behind.

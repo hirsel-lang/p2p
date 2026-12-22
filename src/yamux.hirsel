@@ -152,6 +152,7 @@ pub fn reservation(count: u64) -> Result[u64, Error] {
                     WINDOW
                         + WINDOW / QUANTUM * storage(0)
                         + SHORT * storage(8)
+                        + KEPT * storage(1)
                         + option.unwrap(charge.seq(bytes[Option[Bytes]], ROWS))
                         + option.unwrap(charge.seq(bytes[Option[Bytes]], KEPT))
                         + storage(HEADER + QUANTUM)
@@ -233,15 +234,19 @@ fn over(s: Stream) -> bool {
 }
 
 /// The storage of an ended stream's unread bytes, once `trim` has cut it to size. Its row pays for
-/// a table of `KEPT` chunks.
+/// a table of `KEPT` chunks and what their blocks take beside the bytes.
 fn stored(s: Stream) -> u64 {
+    let blocks = match int.checked_sub(deque.len(s.rx), KEPT) {
+        Some(more) => more * storage(1),
+        None => 0,
+    }
     let room = deque.capacity(s.rx)
     let table = if room > KEPT {
         option.unwrap(charge.seq(bytes[Option[Bytes]], room))
     } else {
         0
     }
-    s.head + s.window.buffered + deque.len(s.rx) * storage(1) + table
+    s.head + s.window.buffered + blocks + table
 }
 
 /// Whether no stream can open. An ended one gives up its place at once, because the peer may open

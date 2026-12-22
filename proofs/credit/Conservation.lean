@@ -393,8 +393,8 @@ def set (streams : List Stream) (id : Nat) (f : Stream → Stream) : List Stream
 
 def fresh (id : Nat) : Stream := ⟨id, whole, 0, true, false, false⟩
 
-/-- When a stream may open. The code counts ended streams' unread bytes in whole blocks, so its
-`taken` can be more than `weigh`. -/
+/-- When a stream may open. The code also counts what many small chunks of ended streams
+take beside their bytes, so its `taken` can be more than `weigh`. -/
 def Room (slots : Nat) (c : Conn) : Prop :=
   c.streams.length < 2 * slots ∧ ∃ taken places : UInt64, weigh c.streams ≤ taken.toNat ∧
     places.toNat = slots * (W + Q) ∧ fits taken places = .ok true
