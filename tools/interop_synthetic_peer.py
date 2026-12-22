@@ -7,7 +7,6 @@ All reference encodings below use only the Python standard library.
 
 import argparse
 import collections
-import itertools
 from pathlib import Path
 import socket
 import struct
@@ -162,10 +161,11 @@ def interleave(sock, dialer):
     expect(sock, frame(UPDATE, ACK, a) + frame(UPDATE, ACK, b))
     split(sock, data(a, b"a") + data(b, b"b") + data(remote, b"z")
           + data(a, b"c", FIN) + data(b, b"d"))
-    # Either stream may be scheduled first. Too little was read to return credit.
-    replies = [data(a, b"after", FIN), data(b, b"", FIN)]
-    allowed = {x + y for x, y in itertools.permutations(replies)}
-    assert exact(sock, sum(map(len, replies))) in allowed
+    # Either stream may be scheduled first. Too little was read to return credit. Go peers act on a
+    # FIN before they store its frame's body, so the FIN follows the last bytes in its own frame.
+    last, end, other = data(a, b"after"), data(a, b"", FIN), data(b, b"", FIN)
+    allowed = {last + end + other, last + other + end, other + last + end}
+    assert exact(sock, len(last + end + other)) in allowed
     split(sock, data(b, b"last", FIN) + frame(UPDATE, RST, remote))
 
 
@@ -194,7 +194,8 @@ def go_away(sock, dialer):
     expect(sock, frame(UPDATE, SYN, live) + frame(UPDATE, SYN, pending))
     split(sock, frame(UPDATE, ACK, live) + frame(AWAY) + data(pending, b"x", ACK))
     split(sock, frame(UPDATE, SYN, local))
-    expect(sock, frame(UPDATE, RST, local) + data(live, b"drain", FIN) + frame(AWAY))
+    expect(sock, frame(UPDATE, RST, local) + data(live, b"drain") + data(live, b"", FIN)
+           + frame(AWAY))
 
 
 def invalid(sock, dialer, name):
