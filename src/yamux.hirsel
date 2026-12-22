@@ -133,7 +133,7 @@ fn growing(count: u64) -> u64 {
     order.max(
         storage(HEADER + QUANTUM),
         order.max(
-            option.unwrap(charge.seq(bytes[Stream], order.min(count, 128))),
+            option.unwrap(charge.seq(bytes[Stream], order.min(2 * count, 256))),
             option.unwrap(charge.seq(bytes[Option[Header]], CONTROLS / 2)),
         ),
     )
@@ -145,13 +145,15 @@ pub fn reservation(count: u64) -> Result[u64, Error] {
     }
     Ok(
         fixed(count)
-            + option.unwrap(charge.seq(bytes[Stream], count))
+            + TAIL
+            + option.unwrap(charge.seq(bytes[Stream], 2 * count))
             + count
                 * (
                     WINDOW
                         + WINDOW / QUANTUM * storage(0)
                         + SHORT * storage(8)
                         + option.unwrap(charge.seq(bytes[Option[Bytes]], ROWS))
+                        + option.unwrap(charge.seq(bytes[Option[Bytes]], KEPT))
                         + storage(HEADER + QUANTUM)
                 ),
     )
@@ -225,6 +227,38 @@ pub fn active(c: Connection) -> u64 {
     list.len(c.streams)
 }
 
+/// Whether a stream has sent and received all it ever will.
+fn over(s: Stream) -> bool {
+    s.reset != None || (s.local_fin && s.remote_fin)
+}
+
+/// The storage of an ended stream's unread bytes, once `trim` has cut it to size. Its row pays for
+/// a table of `KEPT` chunks.
+fn stored(s: Stream) -> u64 {
+    let room = deque.capacity(s.rx)
+    let table = if room > KEPT {
+        option.unwrap(charge.seq(bytes[Option[Bytes]], room))
+    } else {
+        0
+    }
+    s.head + s.window.buffered + deque.len(s.rx) * storage(1) + table
+}
+
+/// Whether no stream can open. An ended one gives up its place at once, because the peer may open
+/// the next right behind its last frame. Until the caller releases it, it keeps a row, and its
+/// unread bytes count towards places.
+fn full(c: Connection) -> bool {
+    let mut taken = 0u64
+    for s in c.streams {
+        taken += if over(s) {
+            leftover(s.window, stored(s))
+        } else {
+            PLACE
+        }
+    }
+    !fits(taken, c.slots * PLACE) || active(c) == 2 * c.slots
+}
+
 pub fn draining(c: Connection) -> bool {
     c.sent_away || c.received_away || c.dead
 }
@@ -289,7 +323,7 @@ fn claim(mut c: Connection, id: u32) -> bool {
 fn add(mut c: Connection, id: u32, inbound: bool) {
     let room = list.capacity(c.streams)
     if active(c) == room {
-        list.reserve(mut c.streams, order.min(c.slots, order.max(4, 2 * room)))
+        list.reserve(mut c.streams, order.min(2 * c.slots, order.max(4, 2 * room)))
     }
     list.push(
         mut c.streams,
@@ -358,7 +392,7 @@ fn place_in_line(c: Connection, id: u32) -> Option[u64] {
 fn seat(mut c: Connection) {
     while c.placed < list.len(c.line)
         && !draining(c)
-        && active(c) < c.slots
+        && !full(c)
         && pending(c, false) < c.pending_max {
         add(mut c, c.line[c.placed], false)
         c.placed += 1
@@ -630,6 +664,9 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
             None => packet(0, FIN, c.streams[i].id, 0),
         }
         c.streams[i].local_fin = fin
+        if fin && c.streams[i].remote_fin {
+            trim(mut c.streams[i])
+        }
         // A FIN left for the next round would hold back the end of every stream in a large batch.
         c.turn = if c.streams[i].closing && !fin {
             i

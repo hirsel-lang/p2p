@@ -7,12 +7,13 @@ const CALM: u64 = 1000000
 
 type Probe: key = Idle | Due | Sent(u32)
 
-/// How much of `budget` is set aside for loans instead of promised to streams.
+/// How much of `budget` is set aside for loans instead of promised to streams. `TAIL` comes out of
+/// it.
 fn aside(budget: u64) -> u64 {
     if budget < 4194304 {
         0
     } else {
-        std.order.min(REACH, budget / 16 * 3)
+        std.order.min(REACH, budget / 16 * 3) - TAIL
     }
 }
 

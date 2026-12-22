@@ -33,6 +33,15 @@ cold fn first(mut s: Stream) {
     s.rx = deque.with_capacity(ROWS / 8)
 }
 
+/// Marks that the peer has sent all.
+fn complete(mut c: Connection, i: u64) {
+    c.streams[i].remote_fin = true
+    if c.streams[i].local_fin {
+        trim(mut c.streams[i])
+        seat(mut c)
+    }
+}
+
 fn push(mut s: Stream, take chunk: Bytes) {
     if deque.capacity(s.rx) == 0 {
         first(mut s)
@@ -116,6 +125,9 @@ pub fn recv(mut c: Connection, id: u32, max_bytes: u64) -> Result[Bytes, Error] 
     c.streams[i].window = window
     let out = unload(mut c.streams[i], n)
     noted(mut c, i, n)
+    if n > 0 && over(c.streams[i]) {
+        seat(mut c)
+    }
     Ok(take out)
 }
 
@@ -176,7 +188,7 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
         if (h.id % 2 == 1) == c.client || !claim(mut c, h.id) {
             return Error(Protocol)
         }
-        if draining(c) || active(c) == c.slots || pending(c, true) == c.pending_max {
+        if draining(c) || full(c) || pending(c, true) == c.pending_max {
             enqueue(mut c, 1, RST, h.id, 0)?
             return Ok(())
         }
@@ -235,7 +247,7 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
         }
     }
     if fin {
-        c.streams[i].remote_fin = true
+        complete(mut c, i)
     }
     Ok(())
 }
@@ -286,7 +298,7 @@ pub fn step(mut c: Connection, data: Bytes, mut at: u64) -> Result[(), Error] {
         if let Ok(i) = find(c, c.receiving) {
             store(mut c.streams[i], list.slice(data, at, at + n))
             if c.left == n && c.fin {
-                c.streams[i].remote_fin = true
+                complete(mut c, i)
             }
         }
         at += n

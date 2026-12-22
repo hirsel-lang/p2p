@@ -32,6 +32,7 @@ jobs:
         hirsel.ai/p2p@1/credit/credit_is_conserved_on_the_wire
         hirsel.ai/p2p@1/credit/one_slow_round_does_not_end_fast_growth
         hirsel.ai/p2p@1/credit/windows_stay_short_without_cause
+        hirsel.ai/p2p@1/driver/a_stream_behind_an_ended_one_has_a_place
         hirsel.ai/p2p@1/driver/a_waiting_write_ends_with_its_connection
         hirsel.ai/p2p@1/driver/fragmented_tcp
         hirsel.ai/p2p@1/streams/a_waiting_open_never_reaches_a_departing_peer

@@ -20,6 +20,9 @@ type Remote {
     received: u64,
     open: bool,
     reset: bool,
+    /// Whether the engine was told to end its half, and whether the wire carried that.
+    closed: bool,
+    shut: bool,
 }
 
 type Peer {
@@ -77,6 +80,38 @@ fn held(s: Remote) -> u64 {
     s.credit + s.sent - s.read
 }
 
+/// What the streams hold: windows and send slots of those that can still carry data, and the unread
+/// bytes of those that ended both ways. Gives also how many there are of each.
+fn owed(p: Peer) -> (u64, u64, u64) {
+    let mut sum = 0u64
+    let mut live = 0u64
+    let mut ended = 0u64
+    for s in p.streams {
+        if !s.open {
+            continue
+        }
+        if s.fin && s.shut {
+            sum += s.sent - s.read
+            ended += 1
+        } else {
+            sum += held(s) + yamux.QUANTUM
+            live += 1
+        }
+    }
+    (sum, live, ended)
+}
+
+/// All a connection may hold: its places, one read of 64 KiB and what it can lend.
+fn within(c: yamux.Connection, p: Peer) -> Result[(), String] {
+    let (sum, live, ended) = owed(p)
+    let slots = yamux.capacity(c)
+    need(
+        sum <= slots * (yamux.WINDOW + yamux.QUANTUM) + 65536 + p.loans,
+        "the streams exceed the budget",
+    )?
+    need(live <= slots && live + ended <= 2 * slots, "too many streams")
+}
+
 /// Delivers up to `n` more bytes of the body under way.
 fn deliver(mut c: yamux.Connection, mut p: Peer, n: u64) -> Result[(), String] {
     let k = std.order.min(n, p.left)
@@ -120,7 +155,19 @@ fn drain(mut c: yamux.Connection, mut p: Peer) -> Result[(), String] {
             need(value == 0, "an ACK carries credit")?
             continue
         }
-        need(flags == 0 && p.streams[at].open, "a frame follows a reset")?
+        need(p.streams[at].open && (kind == 1 || !p.streams[at].shut), "a frame follows an end")?
+        if flags == 4 {
+            need(
+                kind == 0
+                    && value == 0
+                    && p.streams[at].closed
+                    && p.streams[at].received == p.streams[at].written,
+                "a stream ended too early",
+            )?
+            p.streams[at].shut = true
+            continue
+        }
+        need(flags == 0, "a frame has the wrong flags")?
         if kind == 1 {
             need(value > 0, "an empty update")?
             p.streams[at].credit += value
@@ -146,7 +193,8 @@ fn drain(mut c: yamux.Connection, mut p: Peer) -> Result[(), String] {
             )?
         }
     }
-    need(lent <= p.loans, "the windows exceed the budget")
+    need(lent <= p.loans, "the windows exceed the budget")?
+    within(c, p)
 }
 
 fn answer(mut c: yamux.Connection, mut p: Peer) -> Result[(), String] {
@@ -204,17 +252,28 @@ fn act(mut c: yamux.Connection, mut p: Peer, a: Act) -> Result[(), String] {
             p.next - 2
         }
         list.push(mut p.used, id)
-        let room = !p.away && yamux.active(c) < yamux.capacity(c)
+        let (_, live, ended) = owed(p)
+        let mut unread = 0u64
+        for s in p.streams {
+            if s.open && s.fin && s.shut {
+                unread += s.sent - s.read
+            }
+        }
         fed(mut c, header(1, 1, id, 0))?
-        need(
-            yamux.accept_stream(mut c)
-                == if room {
-                    Ok(id)
-                } else {
-                    Error(Blocked)
-                },
-            "admission does not follow free slots",
-        )?
+        let room = yamux.accept_stream(mut c) == Ok(id)
+        let place = yamux.WINDOW + yamux.QUANTUM
+        let slots = yamux.capacity(c)
+        if p.away {
+            need(!room, "a stream opened after a GoAway")?
+        } else if !room {
+            // Beside unread bytes, an ended stream can hold the read part of a chunk and 2 KiB for
+            // its table of chunks.
+            let most = live * place + unread + ended * (yamux.QUANTUM + 2048)
+            need(
+                live + ended == 2 * slots || most > (slots - 1) * place + 65536,
+                "a stream was refused although it fits",
+            )?
+        }
         if room {
             list.push(
                 mut p.streams,
@@ -230,10 +289,22 @@ fn act(mut c: yamux.Connection, mut p: Peer, a: Act) -> Result[(), String] {
                     received: 0,
                     open: true,
                     reset: false,
+                    closed: false,
+                    shut: false,
                 ),
             )
+            within(c, p)?
         }
         return Ok(())
+    }
+    if a.kind == 16 {
+        // A stream that ends both ways as soon as it is open.
+        let before = list.len(p.streams)
+        act(mut c, mut p, Act(kind: 0, stream: 0, amount: 0))?
+        if list.len(p.streams) == before {
+            return Ok(())
+        }
+        return act(mut c, mut p, Act(kind: 15, stream: before, amount: a.amount / 2 * 2))
     }
     if a.kind == 1 {
         return deliver(mut c, mut p, a.amount)
@@ -338,7 +409,24 @@ fn act(mut c: yamux.Connection, mut p: Peer, a: Act) -> Result[(), String] {
         }
         return Ok(())
     }
+    if a.kind == 15 {
+        // The engine ends its half. Often the peer then sends all it may and ends the other.
+        need(yamux.close(mut c, id) == Ok(()), "a live stream cannot be closed")?
+        p.streams[i].closed = true
+        if a.amount % 2 == 0 && p.left == 0 && !p.streams[i].fin {
+            drain(mut c, mut p)?
+            let all = p.streams[i].credit
+            act(mut c, mut p, Act(kind: 6, stream: i, amount: std.order.min(all, 4 * a.amount)))?
+            while p.left > 0 {
+                deliver(mut c, mut p, PIECE)?
+            }
+        }
+        return Ok(())
+    }
     if a.kind == 10 {
+        if p.streams[i].closed {
+            return need(yamux.send(mut c, id, b"x") == Error(Closed), "a closed stream sends")
+        }
         let queued = p.streams[i].written - p.streams[i].received
         let n = std.order.min(
             std.order.min(yamux.QUANTUM - queued, p.streams[i].allowed - queued),
@@ -371,6 +459,10 @@ fn act(mut c: yamux.Connection, mut p: Peer, a: Act) -> Result[(), String] {
         "read bytes changed",
     )?
     p.streams[i].read += n
+    if n == 0 && p.streams[i].fin && p.streams[i].shut {
+        need(yamux.release(mut c, id) == Ok(()), "an ended stream cannot be released")?
+        p.streams[i].open = false
+    }
     Ok(())
 }
 
@@ -459,7 +551,8 @@ fn law(run: (List[Act], u64)) -> Result[(), String] {
     baseline(mut c, mut p, end)
 }
 
-fn acts() -> std.prop.Gen[List[Act]] {
+/// Acts with the kinds in `kinds`, each as likely as it is often there.
+fn acts(take kinds: List[u64]) -> std.prop.Gen[List[Act]] {
     let amount = std
         .prop
         .one_of([
@@ -467,25 +560,13 @@ fn acts() -> std.prop.Gen[List[Act]] {
         std.prop.u64_in(yamux.QUANTUM - 1, yamux.QUANTUM + 1),
         std.prop.u64_in(0, yamux.WINDOW),
     ])
+    let last = list.len(kinds) - 1
     std.prop.list_of(
         std.prop.map(
-            std.prop.triple(
-                std.prop.one_of([std.prop.u64_in(0, 14), std.prop.u64_in(9, 19)]),
-                std.prop.u64_in(0, 7),
-                take amount,
-            ),
+            std.prop.triple(std.prop.u64_in(0, last), std.prop.u64_in(0, 7), take amount),
             fn(t: (u64, u64, u64)) -> Act {
                 let (kind, stream, amount) = t
-                // The usual traffic is more likely than an end.
-                Act(
-                    kind: if kind > 14 {
-                        [1u64, 4u64, 14u64, 14u64, 14u64][kind - 15]
-                    } else {
-                        kind
-                    },
-                    stream: stream,
-                    amount: amount,
-                )
+                Act(kind: kinds[kind], stream: stream, amount: amount)
             },
         ),
         0,
@@ -495,11 +576,21 @@ fn acts() -> std.prop.Gen[List[Act]] {
 
 @test
 fn credit_is_conserved_on_the_wire() {
+    // The usual traffic is more likely than an end. In the second mix, streams pile up that ended
+    // with unread bytes.
+    let usual: List[
+        u64,
+    ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1, 4, 9, 10, 11, 12, 13, 14, 14, 14, 15]
+    let ends: List[u64] = [0, 15, 16, 16, 16, 16, 2, 2, 11, 14]
     let mut c = std.prop.config()
-    c.cases = 300
+    c.cases = 400
     // The engine's reservation, and 1 MiB for the peer's own buffers.
     c.case_bytes = funds() + 1048576
-    let _ = std.prop.check(c, std.prop.pair(acts(), std.prop.u64_in(0, 63)), law)
+    let _ = std.prop.check(
+        c,
+        std.prop.pair(std.prop.one_of([acts(take usual), acts(take ends)]), std.prop.u64_in(0, 63)),
+        law,
+    )
 }
 
 /// A 16 MiB connection on a path of 150 ms with a stream on every slot in `streams`.

@@ -13,6 +13,7 @@ local notation "W" => (262144 : Nat)
 local notation "Q" => (16384 : Nat)
 local notation "L" => (49152 : Nat)
 local notation "P" => (3145728 : Nat)
+local notation "T" => (65536 : Nat)
 
 def held (w : Window) : Nat := w.credit.toNat + w.buffered.toNat + w.consumed.toNat
 
@@ -46,6 +47,16 @@ theorem add_ok {a b : UInt64} (h : a.toNat + b.toNat < 2 ^ 64) :
   refine ⟨UInt64.ofNat (a.toNat + b.toNat), ?_, UInt64.toNat_ofNat_of_lt' h⟩
   simp only [Hirsel.checkedAdd, Hirsel.int.checked_add, lt, ite_true]
   rfl
+
+theorem add_eq {a b c : UInt64} (h : Hirsel.checkedAdd a b = .ok c) :
+    c.toNat = a.toNat + b.toNat := by
+  by_cases lt : a.toNat + b.toNat < 2 ^ 64
+  · obtain ⟨_, e, sum⟩ := add_ok lt
+    cases e.symm.trans h
+    exact sum
+  · have : ¬ Hirsel.Width.toNat a + Hirsel.Width.toNat b < Hirsel.Width.size UInt64 := lt
+    simp only [Hirsel.checkedAdd, Hirsel.int.checked_add, this, ite_false] at h
+    cases h
 
 /-- Each law is a predicate on an implementation, so that a broken one can be shown to fail it. -/
 def AdmitLaw (f : Window → UInt64 → Option Window) : Prop :=
@@ -94,6 +105,14 @@ def WithholdLaw (f : Window → UInt64 → UInt64 → Except Hirsel.Cause (Optio
 def ReclaimLaw (f : Window → UInt64 → Except Hirsel.Cause UInt64) : Prop :=
   ∀ w spare, backing w + spare.toNat < 2 ^ 64 →
     ∃ r, f w spare = .ok r ∧ r.toNat = backing w + spare.toNat
+
+def LeftoverLaw (f : Window → UInt64 → Except Hirsel.Cause UInt64) : Prop :=
+  ∀ w stored, backing w < 2 ^ 64 → ∃ r, f w stored = .ok r ∧ r.toNat = stored.toNat - backing w
+
+/-- One more stream is let in only while its place fits beside everything counted. -/
+def FitsLaw (f : UInt64 → UInt64 → Except Hirsel.Cause Bool) : Prop :=
+  ∀ taken places, taken.toNat + (W + Q) < 2 ^ 64 → places.toNat + T < 2 ^ 64 →
+    ∃ r, f taken places = .ok r ∧ (r = true ↔ taken.toNat + (W + Q) ≤ places.toNat + T)
 
 def DiscardLaw (f : Window → Window) : Prop :=
   ∀ w, (f w).credit = w.credit ∧ (f w).buffered.toNat = 0 ∧ (f w).consumed = w.consumed ∧
@@ -233,6 +252,55 @@ theorem reclaim_law : ReclaimLaw reclaim := by
     exact ⟨r, by simp [reclaim, eq_zero, none_yet, ha, hr, bind, Except.bind],
       by simp only [backing, none_yet, ite_false]; omega⟩
 
+theorem leftover_law : LeftoverLaw leftover := by
+  intro w stored fits
+  obtain ⟨b, hb, sb⟩ := reclaim_law w 0 (by simpa using fits)
+  have sb : b.toNat = backing w := by simpa using sb
+  cases e : Hirsel.int.checked_sub stored b with
+  | some rest =>
+    have := sub_some e
+    exact ⟨rest, by simp [leftover, hb, e, bind, Except.bind, pure, Except.pure], by omega⟩
+  | none =>
+    have := sub_none e
+    exact ⟨0, by simp [leftover, hb, e, bind, Except.bind, pure, Except.pure], by simp; omega⟩
+
+theorem fits_law : FitsLaw fits := by
+  intro taken places ht hp
+  obtain ⟨a, ha, sa⟩ := add_ok (a := taken) (b := 278528) ht
+  obtain ⟨b, hb, sb⟩ := add_ok (a := places) (b := 65536) hp
+  have one : (278528 : UInt64).toNat = 278528 := rfl
+  have two : (65536 : UInt64).toNat = 65536 := rfl
+  refine ⟨decide (a ≤ b), by simp [fits, ha, hb, bind, Except.bind, pure, Except.pure], ?_⟩
+  rw [decide_eq_true_iff, UInt64.le_iff_toNat_le]
+  omega
+
+theorem fits_true {taken places : UInt64} (ok : fits taken places = .ok true) :
+    taken.toNat + (W + Q) ≤ places.toNat + T := by
+  have one : (278528 : UInt64).toNat = 278528 := rfl
+  have two : (65536 : UInt64).toNat = 65536 := rfl
+  cases ha : Hirsel.checkedAdd taken 278528 with
+  | error => simp [fits, ha, bind, Except.bind] at ok
+  | ok a =>
+    cases hb : Hirsel.checkedAdd places 65536 with
+    | error => simp [fits, ha, hb, bind, Except.bind] at ok
+    | ok b =>
+      have := add_eq ha
+      have := add_eq hb
+      have : a ≤ b := by simpa [fits, ha, hb, bind, Except.bind, pure, Except.pure] using ok
+      have := UInt64.le_iff_toNat_le.mp this
+      omega
+
+theorem fits_from {taken places : Nat} (least : taken + (W + Q) ≤ places + T)
+    (small : places + T < 2 ^ 64) : ∃ t p : UInt64, taken ≤ t.toNat ∧ p.toNat = places ∧
+      fits t p = .ok true := by
+  obtain ⟨t, ht⟩ : ∃ t : UInt64, t.toNat = taken :=
+    ⟨_, UInt64.toNat_ofNat_of_lt' (show taken < 2 ^ 64 by omega)⟩
+  obtain ⟨p, hp⟩ : ∃ p : UInt64, p.toNat = places :=
+    ⟨_, UInt64.toNat_ofNat_of_lt' (show places < 2 ^ 64 by omega)⟩
+  obtain ⟨r, ok, law⟩ := fits_law t p (by omega) (by omega)
+  cases law.mpr (by omega)
+  exact ⟨t, p, Nat.le_of_eq ht.symm, hp, ok⟩
+
 private theorem spend_from {a want o q : UInt64} (fits : want.toNat ≤ o.toNat)
     (room : q.toNat + want.toNat ≤ Q) (live : 0 < o.toNat → q.toNat < Q → 0 < want.toNat) :
     let r := match Hirsel.int.checked_sub a want with
@@ -289,7 +357,8 @@ theorem widen_law : WidenLaw widen := by
 /-! ## One connection as a receiver
 
 `spare` is the storage for loans that no stream has. `left` body bytes are still to arrive for the stream `receiving`. `lost` is what a reset dropped
-unread. It exists only here: the code forgets those bytes and never returns their credit. -/
+unread. It exists only here: the code forgets those bytes and never returns their credit. `ended` is
+the peer's FIN and `shut` ours. -/
 
 structure Stream where
   id : Nat
@@ -297,6 +366,16 @@ structure Stream where
   lost : Nat
   live : Bool
   ended : Bool
+  shut : Bool
+
+/-- A stream that will never send or receive again. It keeps its row until the caller lets go. -/
+def over (s : Stream) : Bool := !s.live || (s.ended && s.shut)
+
+/-- What a stream takes of the storage of all places. -/
+def weight (s : Stream) : Nat :=
+  if over s = true then s.window.buffered.toNat - backing s.window else W + Q
+
+def weigh (l : List Stream) : Nat := (l.map weight).sum
 
 /-- `side` is the parity of locally opened IDs and `next` the next of them. `used` holds the IDs the
 peer has opened, in any order, and 0, which names the session. -/
@@ -312,15 +391,20 @@ structure Conn where
 def set (streams : List Stream) (id : Nat) (f : Stream → Stream) : List Stream :=
   streams.map fun s => if s.id = id then f s else s
 
-def fresh (id : Nat) : Stream := ⟨id, whole, 0, true, false⟩
+def fresh (id : Nat) : Stream := ⟨id, whole, 0, true, false, false⟩
+
+/-- When a stream may open. The code counts ended streams' unread bytes in whole blocks, so its
+`taken` can be more than `weigh`. -/
+def Room (slots : Nat) (c : Conn) : Prop :=
+  c.streams.length < 2 * slots ∧ ∃ taken places : UInt64, weigh c.streams ≤ taken.toNat ∧
+    places.toNat = slots * (W + Q) ∧ fits taken places = .ok true
 
 /-- Every change `receive.hirsel` and `yamux.hirsel` make to a receive budget. `slots` is the
 number of streams `new` funded, and `pool` what it set aside for loans. -/
 inductive Step (slots : Nat) (pool : UInt64) : Conn → Conn → Prop
-  | openLocal {c} : c.streams.length < slots →
+  | openLocal {c} : Room slots c →
       Step slots pool c { c with streams := c.streams ++ [fresh c.next], next := c.next + 2 }
-  | openRemote {c id} : c.left.toNat = 0 → id % 2 ≠ c.side → id ∉ c.used →
-      c.streams.length < slots →
+  | openRemote {c id} : c.left.toNat = 0 → id % 2 ≠ c.side → id ∉ c.used → Room slots c →
       Step slots pool c { c with streams := c.streams ++ [fresh id], used := id :: c.used }
   | refuseRemote {c id} : c.left.toNat = 0 → id % 2 ≠ c.side → id ∉ c.used →
       Step slots pool c { c with used := id :: c.used }
@@ -340,8 +424,10 @@ inductive Step (slots : Nat) (pool : UInt64) : Conn → Conn → Prop
   | update {c s v} {d : UInt64} : s ∈ c.streams → s.live = true → s.ended = false →
       grant s.window = .ok (some (v, d)) →
       Step slots pool c { c with streams := set c.streams s.id ({ · with window := v }) }
-  | finish {c s} : s ∈ c.streams →
+  | finish {c s} : c.left.toNat = 0 → s ∈ c.streams →
       Step slots pool c { c with streams := set c.streams s.id ({ · with ended := true }) }
+  | shut {c s} : s ∈ c.streams →
+      Step slots pool c { c with streams := set c.streams s.id ({ · with shut := true }) }
   | reset {c s} : c.left.toNat = 0 → s ∈ c.streams → s.live = true →
       Step slots pool c { c with streams := set c.streams s.id fun s =>
         { s with
@@ -385,7 +471,9 @@ structure Inv (slots : Nat) (pool : UInt64) (c : Conn) : Prop where
   parity : c.next % 2 = c.side
   some_next : 0 < c.next
   session : 0 ∈ c.used
-  admitted : c.streams.length ≤ slots
+  admitted : c.streams.length ≤ 2 * slots
+  places : weigh c.streams ≤ slots * (W + Q) + T
+  quiet : ∀ s ∈ c.streams, s.live = false ∨ s.ended = true → arriving c s.id = 0
 
 theorem mem_set {l : List Stream} {id : Nat} {f : Stream → Stream} {t : Stream}
     (h : t ∈ set l id f) : (∃ s ∈ l, s.id = id ∧ t = f s) ∨ (t ∈ l ∧ t.id ≠ id) := by
@@ -438,9 +526,9 @@ theorem set_absent {l : List Stream} {id : Nat} {f : Stream → Stream}
     have := ih fun s hs => h s (List.mem_cons_of_mem _ hs)
     simp_all [set]
 
-theorem lent_set {l : List Stream} (unique : (l.map (·.id)).Nodup) {s : Stream} (hs : s ∈ l)
+theorem sum_set (g : Stream → Nat) {l : List Stream} (unique : (l.map (·.id)).Nodup) {s : Stream} (hs : s ∈ l)
     {f : Stream → Stream} :
-    lent (set l s.id f) + backing s.window = lent l + backing (f s).window := by
+    ((set l s.id f).map g).sum + g s = (l.map g).sum + g (f s) := by
   induction l with
   | nil => cases hs
   | cons x r ih =>
@@ -449,16 +537,16 @@ theorem lent_set {l : List Stream} (unique : (l.map (·.id)).Nodup) {s : Stream}
     · subst e
       have := set_absent (l := r) (id := s.id) (f := f) fun t ht e =>
         unique.1 (e ▸ List.mem_map_of_mem (f := (·.id)) ht)
-      simp only [set, lent, List.map_cons, List.sum_cons, ite_true] at this ⊢
+      simp only [set, List.map_cons, List.sum_cons, ite_true] at this ⊢
       rw [this]
       omega
     · have ne : x.id ≠ s.id := fun e => unique.1 (e ▸ List.mem_map_of_mem (f := (·.id)) hs)
       have := ih unique.2 hs
-      simp only [set, lent, List.map_cons, List.sum_cons, ne, ite_false] at this ⊢
+      simp only [set, List.map_cons, List.sum_cons, ne, ite_false] at this ⊢
       omega
 
-theorem lent_filter {l : List Stream} (unique : (l.map (·.id)).Nodup) {s : Stream} (hs : s ∈ l) :
-    lent (l.filter (·.id ≠ s.id)) + backing s.window = lent l := by
+theorem sum_filter (g : Stream → Nat) {l : List Stream} (unique : (l.map (·.id)).Nodup) {s : Stream} (hs : s ∈ l) :
+    ((l.filter (·.id ≠ s.id)).map g).sum + g s = (l.map g).sum := by
   induction l with
   | nil => cases hs
   | cons x r ih =>
@@ -470,12 +558,12 @@ theorem lent_filter {l : List Stream} (unique : (l.map (·.id)).Nodup) {s : Stre
         exact fun e => unique.1 (e ▸ List.mem_map_of_mem (f := (·.id)) ht)
       simp only [List.filter_cons, ne_eq, not_true, decide_false, Bool.false_eq_true, ite_false] at this ⊢
       rw [this]
-      simp only [lent, List.map_cons, List.sum_cons]
+      simp only [List.map_cons, List.sum_cons]
       omega
     · have ne : x.id ≠ s.id := fun e => unique.1 (e ▸ List.mem_map_of_mem (f := (·.id)) hs)
       have := ih unique.2 hs
       simp only [List.filter_cons, ne_eq, ne, not_false_eq_true, decide_true, ite_true] at this ⊢
-      simp only [lent, List.map_cons, List.sum_cons] at this ⊢
+      simp only [List.map_cons, List.sum_cons] at this ⊢
       omega
 
 /-- A change to one stream, its loan and the arriving body keeps the invariant when that stream
@@ -486,7 +574,10 @@ theorem change {slots : Nat} {pool : UInt64} {c : Conn} (inv : Inv slots pool c)
       W + (f s).window.extra.toNat)
     (pays : backing (f s).window + spare.toNat = backing s.window + c.spare.toNat)
     (others : ∀ id, id ≠ s.id → (if id = receiving then left.toNat else 0) = arriving c id)
-    (known : Issued c receiving) (dropped : (f s).live = true → (f s).lost = 0) :
+    (known : Issued c receiving) (dropped : (f s).live = true → (f s).lost = 0)
+    (lighter : weight (f s) ≤ weight s)
+    (quiet : (f s).live = false ∨ (f s).ended = true →
+      (if s.id = receiving then left.toNat else 0) = 0) :
     Inv slots pool { c with streams := set c.streams s.id f, spare, left, receiving } where
   funded t ht := by
     rcases mem_set ht with ⟨u, hu, e, rfl⟩ | ⟨old, ne⟩
@@ -498,9 +589,10 @@ theorem change {slots : Nat} {pool : UInt64} {c : Conn} (inv : Inv slots pool c)
       rw [others t.id ne]
       exact this
   paid := by
-    have := lent_set inv.unique hs (f := f)
+    have := sum_set (backing ·.window) inv.unique hs (f := f)
     have := inv.paid
-    show lent (set c.streams s.id f) + spare.toNat = pool.toNat
+    simp only [lent] at this
+    show ((set c.streams s.id f).map (backing ·.window)).sum + spare.toNat = pool.toNat
     omega
   small := inv.small
   dropped t ht := by
@@ -527,8 +619,23 @@ theorem change {slots : Nat} {pool : UInt64} {c : Conn} (inv : Inv slots pool c)
   some_next := inv.some_next
   session := inv.session
   admitted := by
-    show (set c.streams s.id f).length ≤ slots
+    show (set c.streams s.id f).length ≤ 2 * slots
     simpa [set] using inv.admitted
+  places := by
+    have := sum_set weight inv.unique hs (f := f)
+    have := inv.places
+    simp only [weigh] at this
+    show ((set c.streams s.id f).map weight).sum ≤ slots * (W + Q) + T
+    omega
+  quiet t ht done := by
+    rcases mem_set ht with ⟨u, hu, e, rfl⟩ | ⟨old, ne⟩
+    · cases same_stream inv.unique hu hs e
+      simp only [arriving, keep]
+      exact quiet done
+    · have := inv.quiet t old done
+      show (if t.id = receiving then left.toNat else 0) = 0
+      rw [others t.id ne]
+      exact this
 
 theorem issued_later {c : Conn} {next i : Nat} {used : List Nat}
     (grows : c.next ≤ next ∧ c.used ⊆ used) (h : Issued c i) : Issued { c with next, used } i := by
@@ -540,12 +647,13 @@ theorem issued_later {c : Conn} {next i : Nat} {used : List Nat}
 /-- A new stream starts with a whole window and an ID no stream or body has used. -/
 theorem opened {slots : Nat} {pool : UInt64} {c : Conn} (inv : Inv slots pool c) {id next : Nat}
     {used : List Nat} (new : ¬ Issued c id) (grows : c.next ≤ next ∧ c.used ⊆ used) (parity : next % 2 = c.side)
-    (now : if id % 2 = c.side then id < next else id ∈ used) (room : c.streams.length < slots)
+    (now : if id % 2 = c.side then id < next else id ∈ used) (room : Room slots c)
     (real : id ≠ 0) :
     Inv slots pool { c with streams := c.streams ++ [fresh id], next, used } := by
   have older : ∀ i, Issued c i → Issued { c with next, used } i := fun _ => issued_later grows
   refine ⟨?_, ?_, inv.small, ?_, ?_, ?_, ?_, older _ inv.known, parity,
-    Nat.lt_of_lt_of_le inv.some_next grows.1, grows.2 inv.session, by simpa using Nat.succ_le_of_lt room⟩
+    Nat.lt_of_lt_of_le inv.some_next grows.1, grows.2 inv.session,
+    by simpa using Nat.succ_le_of_lt room.1, ?_, ?_⟩
   · intro s hs
     rcases List.mem_append.mp hs with old | hs
     · exact inv.funded s old
@@ -576,6 +684,38 @@ theorem opened {slots : Nat} {pool : UInt64} {c : Conn} (inv : Inv slots pool c)
     · exact inv.real s old
     · cases List.mem_singleton.mp hs
       exact real
+  · obtain ⟨_, taken, places, counted, all, ok⟩ := room
+    have := fits_true ok
+    simp only [weigh] at counted
+    simp only [weigh, List.map_append, List.sum_append, List.map_cons, List.map_nil, List.sum_cons,
+      List.sum_nil]
+    have : weight (fresh id) = W + Q := rfl
+    omega
+  · intro s hs done
+    rcases List.mem_append.mp hs with old | hs
+    · exact inv.quiet s old done
+    · cases List.mem_singleton.mp hs
+      simp [fresh] at done
+
+/-- Ending a stream gives up its place: its unread bytes beside its loan are at most a window. -/
+theorem weight_ends {slots : Nat} {pool : UInt64} {c : Conn} (inv : Inv slots pool c) {s t : Stream}
+    (hs : s ∈ c.streams) (same : t.window = s.window) (still : over s = true → over t = true) :
+    weight t ≤ weight s := by
+  have p := inv.funded s hs
+  simp only [total, held] at p
+  have : s.window.extra.toNat ≤ backing s.window := by simp only [backing]; split <;> omega
+  simp only [weight, same]
+  by_cases a : over s = true
+  · simp [a, still a]
+  · by_cases b : over t = true <;> simp only [a, b, ite_true, ite_false, Bool.false_eq_true] <;> omega
+
+theorem weight_open {s : Stream} (live : s.live = true) (open_ : s.ended = false) :
+    weight s = W + Q := by simp [weight, over, live, open_]
+
+theorem weight_reads {s t : Stream} (flags : over t = over s) (extra : t.window.extra = s.window.extra)
+    (less : t.window.buffered.toNat ≤ s.window.buffered.toNat) : weight t ≤ weight s := by
+  simp only [weight, flags, backing, extra]
+  split <;> omega
 
 theorem parts {slots : Nat} {pool : UInt64} {c : Conn} (inv : Inv slots pool c) {s : Stream} (hs : s ∈ c.streams) :
     s.window.credit.toNat + s.window.buffered.toNat + s.window.consumed.toNat +
@@ -664,7 +804,7 @@ theorem step_keeps {slots : Nat} {pool : UInt64} {c d : Conn} (inv : Inv slots p
     have grows := And.intro (Nat.le_refl c.next) (List.subset_cons_self id c.used)
     exact ⟨inv.funded, inv.paid, inv.small, inv.dropped, inv.unique, fun s hs => issued_later grows (inv.issued s hs), inv.real,
       issued_later grows inv.known,
-      inv.parity, inv.some_next, grows.2 inv.session, inv.admitted⟩
+      inv.parity, inv.some_next, grows.2 inv.session, inv.admitted, inv.places, inv.quiet⟩
   | drainHeader z small =>
     have zero : Issued c 0 := by
       unfold Issued
@@ -672,18 +812,21 @@ theorem step_keeps {slots : Nat} {pool : UInt64} {c d : Conn} (inv : Inv slots p
       · exact inv.some_next
       · exact inv.session
     refine ⟨?_, inv.paid, inv.small, inv.dropped, inv.unique, inv.issued, inv.real, zero, inv.parity,
-      inv.some_next, inv.session, inv.admitted⟩
+      inv.some_next, inv.session, inv.admitted, inv.places,
+      fun s hs _ => by simp [arriving, inv.real s hs]⟩
     intro s hs
     have := inv.funded s hs
     rw [total, idle z] at this
     simpa [total, arriving, inv.real s hs] using this
-  | @header s n v z hs live _ ok =>
+  | @header s n v z hs live open_ ok =>
     have law := admit_law s.window n
     rw [ok] at law
     have p := parts inv hs
     rw [idle z] at p
     refine change inv hs (by intro _; rfl) ?_ ?_ ?_ (inv.issued _ hs)
       (by simpa using inv.dropped _ hs)
+      (by rw [weight_open live open_]; exact Nat.le_of_eq (weight_open live open_))
+      (by simp [live, open_])
     · simp only [held, ite_true, law.2.1, law.2.2.1, law.2.2.2]
       omega
     · simp only [backing, law.2.2.2]
@@ -695,14 +838,29 @@ theorem step_keeps {slots : Nat} {pool : UInt64} {c d : Conn} (inv : Inv slots p
     simp only [arriving, same, ite_true] at p
     obtain ⟨h1, h2, h3, h4⟩ := arrive_eq ok (by omega)
     refine change inv hs (by intro _; rfl) ?_ ?_ ?_ inv.known (by simpa using inv.dropped _ hs)
+      ?_ ?_
     · simp only [held, same, ite_true, h1, h3, h4]
       omega
     · simp only [backing, h4]
     · intro id ne
       simp [arriving, same ▸ ne]
+    · rename_i s k rest v
+      by_cases done : over s = true
+      · have : c.left.toNat = 0 := by
+          have := inv.quiet s hs (by simp only [over, Bool.or_eq_true, Bool.and_eq_true,
+            Bool.not_eq_true'] at done; exact done.imp id And.left)
+          simpa [arriving, same] using this
+        exact weight_reads rfl h4 (by simp only [h2]; omega)
+      · have : over { s with window := v } = over s := rfl
+        simp [weight, this, done]
+    · intro done
+      have := inv.quiet _ hs done
+      simp only [arriving, same, ite_true] at this ⊢
+      omega
   | drainBody none split =>
     refine ⟨?_, inv.paid, inv.small, inv.dropped, inv.unique, inv.issued, inv.real, inv.known,
-      inv.parity, inv.some_next, inv.session, inv.admitted⟩
+      inv.parity, inv.some_next, inv.session, inv.admitted, inv.places,
+      fun s hs _ => by simp [arriving, none s hs]⟩
     intro s hs
     have := inv.funded s hs
     simpa [total, arriving, none s hs] using this
@@ -711,23 +869,35 @@ theorem step_keeps {slots : Nat} {pool : UInt64} {c d : Conn} (inv : Inv slots p
     have b := bounded inv hs
     obtain ⟨_, h1, h2, h3, h4⟩ := read_eq ok (by omega)
     refine change inv hs (by intro _; rfl) ?_ (by simp only [backing, h4]) (fun _ _ => rfl) inv.known
-      (by simpa using inv.dropped _ hs)
+      (by simpa using inv.dropped _ hs) (weight_reads rfl h4 (by simp only; omega)) (fun h => (inv.quiet _ hs :) h)
     simp only [held, h1, h4]
     simp only [arriving] at p
     omega
-  | update hs live _ ok =>
+  | update hs live open_ ok =>
     have p := parts inv hs
     have b := bounded inv hs
     obtain ⟨_, _, h1, h2, h3, h4⟩ := grant_eq ok (by omega)
     refine change inv hs (by intro _; rfl) ?_ (by simp only [backing, h4]) (fun _ _ => rfl) inv.known
       (by simpa using inv.dropped _ hs)
+      (by rw [weight_open live open_]; exact Nat.le_of_eq (weight_open live open_)) (fun h => (inv.quiet _ hs :) h)
     simp only [held, h2, h4]
     simp only [arriving] at p
     omega
-  | finish hs =>
+  | finish z hs =>
     have p := parts inv hs
     refine change inv hs (by intro _; rfl) ?_ rfl (fun _ _ => rfl) inv.known
       (by simpa using inv.dropped _ hs)
+      (weight_ends inv hs rfl (by simp only [over]; intro h; revert h; simp; grind))
+      (fun _ => idle z _)
+    simp only [held]
+    simp only [arriving] at p
+    omega
+  | shut hs =>
+    have p := parts inv hs
+    refine change inv hs (by intro _; rfl) ?_ rfl (fun _ _ => rfl) inv.known
+      (by simpa using inv.dropped _ hs)
+      (weight_ends inv hs rfl (by simp only [over]; intro h; revert h; simp; grind))
+      (fun h => (inv.quiet _ hs :) h)
     simp only [held]
     simp only [arriving] at p
     omega
@@ -735,26 +905,28 @@ theorem step_keeps {slots : Nat} {pool : UInt64} {c d : Conn} (inv : Inv slots p
     have p := parts inv hs
     have law := discard_law
     refine change inv hs (by intro _; rfl) ?_ (by simp only [backing, law _]) (fun _ _ => rfl) inv.known
-      (by simp)
+      (by simp) (by simp [weight, over, law _]) (fun _ => idle z _)
     simp only [held, law _]
     simp only [arriving] at p
     omega
-  | lend hs live _ small ok =>
+  | lend hs live open_ small ok =>
     have p := parts inv hs
     have b := bounded inv hs
     have := inv.small
     obtain ⟨h1, h2, h3, h4, h5⟩ := lend_eq ok (by omega) (by omega) (by omega)
     refine change inv hs (by intro _; rfl) ?_ h5 (fun _ _ => rfl) inv.known
       (by simpa using inv.dropped _ hs)
+      (by rw [weight_open live open_]; exact Nat.le_of_eq (weight_open live open_)) (fun h => (inv.quiet _ hs :) h)
     simp only [held, h1, h2]
     simp only [arriving] at p
     omega
-  | withhold hs live _ ok =>
+  | withhold hs live open_ ok =>
     have p := parts inv hs
     have b := bounded inv hs
     obtain ⟨h1, h2, h3, h4, h5⟩ := withhold_eq ok (by omega)
     refine change inv hs (by intro _; rfl) ?_ h5 (fun _ _ => rfl) inv.known
       (by simpa using inv.dropped _ hs)
+      (by rw [weight_open live open_]; exact Nat.le_of_eq (weight_open live open_)) (fun h => (inv.quiet _ hs :) h)
     simp only [held, h1, h2]
     simp only [arriving] at p
     omega
@@ -763,23 +935,33 @@ theorem step_keeps {slots : Nat} {pool : UInt64} {c d : Conn} (inv : Inv slots p
     have paid : lent (c.streams.filter (·.id ≠ s.id)) + rest.toNat = pool.toNat := by
       obtain ⟨_, e, back⟩ := reclaim_law s.window c.spare (by omega)
       cases e.symm.trans ok
-      have := lent_filter inv.unique hs
+      have := sum_filter (backing ·.window) inv.unique hs
       have := inv.paid
+      simp only [lent] at this ⊢
+      omega
+    have lighter : weigh (c.streams.filter (·.id ≠ s.id)) ≤ weigh c.streams := by
+      have := sum_filter weight inv.unique hs
+      simp only [weigh] at this ⊢
       omega
     refine ⟨fun s hs => inv.funded s (List.mem_filter.mp hs).1, paid, inv.small,
       fun s hs => inv.dropped s (List.mem_filter.mp hs).1,
       inv.unique.sublist ((List.filter_sublist).map _),
       fun s hs => inv.issued s (List.mem_filter.mp hs).1,
       fun s hs => inv.real s (List.mem_filter.mp hs).1, inv.known, inv.parity, inv.some_next, inv.session,
-      Nat.le_trans (List.length_filter_le _ _) inv.admitted⟩
+      Nat.le_trans (List.length_filter_le _ _) inv.admitted, Nat.le_trans lighter inv.places,
+      fun s hs => inv.quiet s (List.mem_filter.mp hs).1⟩
 
 theorem reachable_inv {slots : Nat} {pool : UInt64} {c : Conn} (h : Reachable slots pool c) : Inv slots pool c := by
   induction h with
-  | client small => exact ⟨by simp, by simp [lent], small, by simp, by simp, by simp, by simp, by simp [Issued], rfl, by simp, by simp, by simp⟩
-  | server small => exact ⟨by simp, by simp [lent], small, by simp, by simp, by simp, by simp, by simp [Issued], by simp, by simp, by simp, by simp⟩
+  | client small => exact ⟨by simp, by simp [lent], small, by simp, by simp, by simp, by simp, by simp [Issued], rfl, by simp, by simp, by simp, by simp [weigh], by simp⟩
+  | server small => exact ⟨by simp, by simp [lent], small, by simp, by simp, by simp, by simp, by simp [Issued], by simp, by simp, by simp, by simp, by simp [weigh], by simp⟩
   | step _ s ih => exact step_keeps ih s
 
 /-! ## What follows for every reachable connection -/
+
+/-- What a stream can come to hold. -/
+def storage (c : Conn) (s : Stream) : Nat :=
+  if over s = true then s.window.buffered.toNat else total c s + Q
 
 section reached
 variable {slots : Nat} {pool : UInt64} {c : Conn} (reached : Reachable slots pool c)
@@ -831,14 +1013,14 @@ theorem arithmetic_never_faults {s : Stream} (hs : s ∈ c.streams) :
   · obtain ⟨r, ok, _⟩ := reclaim_law s.window c.spare (by omega)
     exact ⟨r, ok⟩
 
-/-- All streams together stay inside the budget `new` was given, which must cover a window and
-a send slot for each of `slots` streams and the pool. Loans count with their blocks. -/
-theorem shared_budget {budget : Nat} (funded : slots * (W + Q) + pool.toNat ≤ budget) :
-    (c.streams.map (total c)).sum ≤ c.streams.length * W + lent c.streams ∧
-      (c.streams.map (total c)).sum + slots * Q + c.spare.toNat ≤ budget := by
+/-- All streams together stay inside the budget `new` was given, which must cover a window and a
+send slot for each of `slots` places, the allowance and the pool. An ended stream counts its unread
+bytes, for no more can arrive. Any other counts its whole window, its loan and a send slot. -/
+theorem shared_budget {budget : Nat} (funded : slots * (W + Q) + T + pool.toNat ≤ budget) :
+    (c.streams.map (storage c)).sum + c.spare.toNat ≤ budget ∧ c.streams.length ≤ 2 * slots := by
   have inv := reachable_inv reached
   have sum : ∀ l : List Stream, (∀ s ∈ l, total c s = W + s.window.extra.toNat) →
-      (l.map (total c)).sum ≤ l.length * W + lent l := by
+      (l.map (storage c)).sum ≤ weigh l + lent l := by
     intro l h
     induction l with
     | nil => simp
@@ -846,29 +1028,56 @@ theorem shared_budget {budget : Nat} (funded : slots * (W + Q) + pool.toNat ≤ 
       have := h x (List.mem_cons_self ..)
       have := ih fun s hs => h s (List.mem_cons_of_mem _ hs)
       have : x.window.extra.toNat ≤ backing x.window := by simp only [backing]; split <;> omega
-      simp only [lent, List.map_cons, List.sum_cons, List.length_cons] at *
+      have : storage c x ≤ weight x + backing x.window := by
+        simp only [storage, weight]
+        split <;> omega
+      simp only [weigh, lent, List.map_cons, List.sum_cons] at *
       omega
   have := sum c.streams inv.funded
-  have := inv.admitted
+  have := inv.places
   have := inv.paid
-  exact ⟨by assumption, by omega⟩
+  exact ⟨by omega, inv.admitted⟩
 
-/-- However much is lent, a free slot opens for either side with a whole window, no other stream
-changes, and the budget still holds. -/
-theorem slot_opens {budget : Nat} (funded : slots * (W + Q) + pool.toNat ≤ budget)
-    (room : c.streams.length < slots) :
+/-- However much is lent, a stream opens for either side with a whole window while there is room, no
+other stream changes, and the budget still holds. -/
+theorem slot_opens {budget : Nat} (funded : slots * (W + Q) + T + pool.toNat ≤ budget)
+    (room : Room slots c) :
     (∃ d, Step slots pool c d ∧ d.streams = c.streams ++ [fresh c.next] ∧
-      (d.streams.map (total d)).sum + slots * Q ≤ budget) ∧
+      (d.streams.map (storage d)).sum ≤ budget) ∧
     (∀ id, c.left.toNat = 0 → id % 2 ≠ c.side → id ∉ c.used →
       ∃ d, Step slots pool c d ∧ d.streams = c.streams ++ [fresh id] ∧
-        (d.streams.map (total d)).sum + slots * Q ≤ budget) ∧
+        (d.streams.map (storage d)).sum ≤ budget) ∧
     ∀ id, (fresh id).window.credit.toNat = W := by
   refine ⟨⟨_, .openLocal room, rfl, ?_⟩, fun id z side unused =>
     ⟨_, .openRemote z side unused room, rfl, ?_⟩, fun _ => rfl⟩
-  · have := (shared_budget (.step reached (.openLocal room)) funded).2
-    omega
-  · have := (shared_budget (.step reached (.openRemote z side unused room)) funded).2
-    omega
+  · exact Nat.le_trans (Nat.le_add_right _ _)
+      (shared_budget (.step reached (.openLocal room)) funded).1
+  · exact Nat.le_trans (Nat.le_add_right _ _)
+      (shared_budget (.step reached (.openRemote z side unused room)) funded).1
+
+omit reached in
+/-- Ended streams with little left to read keep nobody out, whether or not the caller has let go of
+them: a place is free as soon as fewer than `slots` streams are still going. -/
+theorem ended_leave_room (small : slots * (W + Q) + T < 2 ^ 64)
+    (going : (c.streams.filter (!over ·)).length < slots)
+    (read : ((c.streams.filter over).map (·.window.buffered.toNat)).sum ≤ T)
+    (rows : c.streams.length < 2 * slots) : Room slots c := by
+  have sum : ∀ l : List Stream, weigh l ≤ (l.filter (!over ·)).length * (W + Q) +
+      ((l.filter over).map (·.window.buffered.toNat)).sum := by
+    intro l
+    induction l with
+    | nil => simp [weigh]
+    | cons x r ih =>
+      by_cases o : over x = true
+      · simp only [weigh, weight, List.map_cons, List.sum_cons, List.filter_cons, o, ite_true,
+          Bool.not_true, Bool.false_eq_true, ite_false] at ih ⊢
+        omega
+      · simp only [weigh, weight, List.map_cons, List.sum_cons, List.filter_cons, o, ite_true,
+          Bool.not_false, Bool.false_eq_true, ite_false, List.length_cons] at ih ⊢
+        omega
+  have := sum c.streams
+  have least : weigh c.streams + (W + Q) ≤ slots * (W + Q) + T := by omega
+  exact ⟨rows, fits_from least small⟩
 
 /-- Credit the peer has heard of is never taken back. Only a header that spends it lowers it, and
 a loan that ends leaves it as it is. -/
@@ -929,7 +1138,7 @@ theorem sent_credit_stays {d : Conn} (step : Step slots pool c d) {s t : Stream}
     have b := bounded inv hu
     have := (grant_eq ok (by omega)).2.2.1
     exact .inl (changed hu ht (fun _ => rfl) (by simp only; omega))
-  | finish hu => exact .inl (changed hu ht (fun _ => rfl) (Nat.le_refl _))
+  | finish _ hu | shut hu => exact .inl (changed hu ht (fun _ => rfl) (Nat.le_refl _))
   | reset _ hu _ => exact .inl (changed hu ht (fun _ => rfl) (Nat.le_refl _))
   | lend hu _ _ small ok =>
     have p := parts inv hu
@@ -975,7 +1184,7 @@ theorem blocked_peer_is_owed {s : Stream} (hs : s ∈ c.streams) (live : s.live 
 
 end reached
 
-example {slots : Nat} (funded : slots * (W + Q) + P ≤ 16 * 1024 * 1024) : slots ≤ 48 := by omega
+example {slots : Nat} (funded : slots * (W + Q) + T + (P - T) ≤ 16 * 1024 * 1024) : slots ≤ 48 := by omega
 
 /-- What `backing` charges beside the bytes covers their blocks: unread bytes past `W` fill
 `whole` blocks and parts of a first and a last one, and the table of blocks takes at most one. -/
@@ -1022,7 +1231,7 @@ inductive Updates (slots : Nat) (pool : UInt64) : Nat → Conn → Conn → Prop
 
 /-- Whatever order serves them, at most one update per stream is sent before none is due. -/
 theorem updates_end {slots n : Nat} {pool : UInt64} {c d : Conn} (inv : Inv slots pool c) (h : Updates slots pool n c d) :
-    owed d + n = owed c ∧ n ≤ slots := by
+    owed d + n = owed c ∧ n ≤ c.streams.length := by
   have count : owed d + n = owed c := by
     induction h with
     | none => rfl
@@ -1036,7 +1245,6 @@ theorem updates_end {slots n : Nat} {pool : UInt64} {c d : Conn} (inv : Inv slot
       simp only [owed] at *
       omega
   have : owed c ≤ c.streams.length := List.length_filter_le _ _
-  have := inv.admitted
   exact ⟨count, by omega⟩
 
 /-! ## One direction between two engines
@@ -1206,6 +1414,20 @@ theorem revoking_withhold_fails : ¬ WithholdLaw fun w spare back => .ok (if bac
   obtain ⟨_, e, bad⟩ := h ⟨2, 0, 2, 2⟩ 0 1 (by decide)
   cases e
   exact absurd bad.1 (by decide)
+
+/-- Lets a stream in without its own place, so all streams together can pass the budget. -/
+theorem crowded_fits_fails : ¬ FitsLaw fun taken places => .ok (decide (taken ≤ places + 65536)) := by
+  intro h
+  obtain ⟨_, e, bad⟩ := h 65536 0 (by decide) (by decide)
+  have := bad.mp (Except.ok.inj e ▸ (by decide))
+  exact absurd this (by decide)
+
+/-- Forgets unread bytes that no loan pays for. -/
+theorem forgetful_leftover_fails : ¬ LeftoverLaw fun _ _ => .ok 0 := by
+  intro h
+  obtain ⟨_, e, bad⟩ := h ⟨0, 0, 0, 0⟩ 1 (by decide)
+  cases e
+  exact absurd bad (by decide)
 
 /-- Ignores queued bytes, so a window can pass the 32-bit limit. -/
 theorem forgetful_widen_fails : ¬ WidenLaw fun a _ n =>

@@ -4,16 +4,25 @@ type Link: send {
     tasks: Tasks,
     clock: Clock,
     plan: std.sim.world.Plan,
+    queue: u64,
     fragment: u64,
 }
 
 fn serve(take link: Link) waits {
-    let Link(port: take port, network, tasks, clock, plan: take initial, fragment) = take link
+    let Link(
+        port: take port,
+        network,
+        tasks,
+        clock,
+        plan: take initial,
+        queue,
+        fragment,
+    ) = take link
     let mut plan = take initial
     let mut sim = std
         .sim
         .net
-        .new(std.sim.net.Config(queue_bytes: 256, fragment_bytes: fragment, latency_ns: 0))
+        .new(std.sim.net.Config(queue_bytes: queue, fragment_bytes: fragment, latency_ns: 0))
     std.sim.net.set_source(mut sim, V4(127, 0, 0, 1))
     let _ = std.sim.net.serve(tasks, network, sim, mut plan, clock, take port)
 }
@@ -33,7 +42,7 @@ fn fragmented_tcp(tasks: Tasks) waits {
     let mut service = task.spawn(
         tasks,
         bytes 4194304,
-        Link(port: take port, network, tasks, clock, plan: take plan, fragment: 3),
+        Link(port: take port, network, tasks, clock, plan: take plan, queue: 256, fragment: 3),
         serve,
     )
     let until: Until = At(clock, 1000000000)
@@ -143,7 +152,15 @@ fn cut_write(take input: std.prop.Case[Cut, ()]) -> Result[(), String] waits {
     let mut service = task.spawn(
         tasks,
         bytes 4194304,
-        Link(port: take port, network, tasks, clock, plan: take plan, fragment: cut.fragment),
+        Link(
+            port: take port,
+            network,
+            tasks,
+            clock,
+            plan: take plan,
+            queue: 256,
+            fragment: cut.fragment,
+        ),
         serve,
     )
     let until: Until = At(clock, 1000000000)
@@ -230,5 +247,268 @@ fn a_waiting_write_ends_with_its_connection(tasks: Tasks) -> Result[(), ()] wait
             },
         ),
         cut_write,
+    )
+}
+
+/// Calls on connections with `slots` places. Each sends `sent` bytes and gets `replied` back.
+type Calls: send + plain {
+    slots: u64,
+    sent: u64,
+    replied: u64,
+    /// Whether the server ends its half first, like the receiver of an upload, or after the call.
+    upload: bool,
+    fragment: u64,
+}
+
+const CALLS: u64 = 40
+
+type End: send {
+    input: ReadHalf,
+    output: WriteHalf,
+    calls: Calls,
+    until: Until,
+}
+
+type Answer: send + plain {
+    id: u32,
+    got: u64,
+    replied: bool,
+}
+
+/// Reads, answers and releases all it can each time input has come, until the client leaves.
+fn answers(take end: End) -> Result[(), String] waits {
+    let End(input: take input, output: take output, calls, until) = take end
+    let mut input = take input
+    let mut output = take output
+    let mut c = result
+        .unwrap(yamux.new(false, result.unwrap(yamux.reservation(calls.slots)), calls.slots))
+    let mut reply: Bytes = []
+    list.fill(mut reply, calls.replied, 2)
+    let mut open: List[Answer] = []
+    loop {
+        while let Ok(id) = yamux.accept_stream(mut c) {
+            list.push(mut open, Answer(id: id, got: 0, replied: false))
+        }
+        let mut i = 0u64
+        while i < list.len(open) {
+            let id = open[i].id
+            let mut ended = false
+            loop {
+                match yamux.recv(mut c, id, 65536) {
+                    Ok(data) => {
+                        if list.is_empty(data) {
+                            ended = true
+                            break
+                        }
+                        open[i].got += list.len(data)
+                    },
+                    Error(Blocked) => break,
+                    Error(_) => return Error("the server lost a call"),
+                }
+            }
+            if !open[i].replied && (calls.upload || ended) {
+                if calls.replied > 0 && yamux.send(mut c, id, reply) != Ok(calls.replied) {
+                    return Error("the server cannot reply")
+                }
+                result.unwrap(yamux.close(mut c, id))
+                open[i].replied = true
+            }
+            if ended && open[i].got != calls.sent {
+                return Error("the server got other bytes")
+            }
+            if ended && yamux.release(mut c, id) == Ok(()) {
+                let _ = list.swap_remove(mut open, i)
+            } else {
+                i += 1
+            }
+        }
+        match tcp.pump(mut c, mut input, mut output, until) {
+            Ok(()) => (),
+            Error(Closed) | Error(Uncertain) => {
+                // The client has left. It saw every reply, but the last FIN can still hold a row.
+                for a in open {
+                    if a.got != calls.sent || !a.replied {
+                        return Error("the server missed a call")
+                    }
+                }
+                return Ok(())
+            },
+            Error(_) => return Error("the server lost its connection"),
+        }
+    }
+}
+
+type Sent: send + plain {
+    id: u32,
+    written: bool,
+    got: u64,
+}
+
+/// Opens every call at once, so most wait for a place that an earlier one leaves.
+fn asks(take end: End) -> Result[(), String] waits {
+    let End(input: take input, output: take output, calls, until) = take end
+    let mut input = take input
+    let mut output = take output
+    let mut c = result
+        .unwrap(yamux.new(true, result.unwrap(yamux.reservation(calls.slots)), calls.slots))
+    let mut request: Bytes = []
+    list.fill(mut request, calls.sent, 1)
+    let mut open: List[Sent] = []
+    for _ in 0u64 .. CALLS {
+        list.push(
+            mut open,
+            Sent(id: result.unwrap(yamux.open_stream(mut c)), written: false, got: 0),
+        )
+    }
+    let mut refused = 0u64
+    while !list.is_empty(open) {
+        let mut i = 0u64
+        while i < list.len(open) {
+            let id = open[i].id
+            // An upload ends once the server has ended its half.
+            let mut ended = false
+            loop {
+                match yamux.recv(mut c, id, 65536) {
+                    Ok(data) => {
+                        if list.is_empty(data) {
+                            ended = true
+                            break
+                        }
+                        open[i].got += list.len(data)
+                    },
+                    Error(Blocked) => break,
+                    Error(Reset(_)) => {
+                        refused += 1
+                        ended = true
+                        break
+                    },
+                    Error(_) => return Error("the client lost a call"),
+                }
+            }
+            if !open[i].written && (!calls.upload || ended) {
+                match yamux.send(mut c, id, request) {
+                    Ok(n) => {
+                        if n != calls.sent {
+                            return Error("the client cannot send")
+                        }
+                        result.unwrap(yamux.close(mut c, id))
+                        open[i].written = true
+                    },
+                    Error(Blocked) | Error(Reset(_)) => (),
+                    Error(_) => return Error("the client cannot send"),
+                }
+            }
+            result.unwrap(tcp.flush(mut c, mut output, until))
+            if ended && yamux.release(mut c, id) == Ok(()) {
+                let _ = list.swap_remove(mut open, i)
+            } else {
+                i += 1
+            }
+        }
+        if !list.is_empty(open) && tcp.pump(mut c, mut input, mut output, until) != Ok(()) {
+            return Error("the client lost its connection")
+        }
+    }
+    result.unwrap(tcp.flush(mut c, mut output, until))
+    drop(take output)
+    let mut rest: Bytes = list.with_capacity(256)
+    while result.unwrap_or(host.recv_bounded(mut input, mut rest, 256, until), 0) > 0 {
+        list.clear(mut rest)
+    }
+    if refused > 0 {
+        return Error("\(refused) of \(CALLS) calls were refused")
+    }
+    Ok(())
+}
+
+fn followed(take input: std.prop.Case[Calls, ()]) -> Result[(), String] waits {
+    let tasks = input.tasks
+    let calls = input.value
+    let (take initial, clock) = std.sim.world.new(input.world_seed, 0, 0)
+    let mut world = take initial
+    let plan = std.sim.world.detach(mut world)
+    let mut ticker = task.spawn(tasks, bytes 65536, take world, tick)
+    let (network, take port) = provide.net(bytes 4096)
+    let mut service = task.spawn(
+        tasks,
+        bytes 4194304,
+        Link(
+            port: take port,
+            network,
+            tasks,
+            clock,
+            plan: take plan,
+            queue: 262144,
+            fragment: calls.fragment,
+        ),
+        serve,
+    )
+    let until: Until = At(clock, 60000000000)
+    let (take listen, addr) = result.unwrap(host.listen(network, std.net.localhost(0), 1))
+    let mut listener = take listen
+    let socket = result.unwrap(host.connect(network, addr, until))
+    let (take remote, _) = result.unwrap(host.accept(mut listener, until))
+    let (take ar, take aw) = net.split(take socket)
+    let (take br, take bw) = net.split(take remote)
+    let mut server = task.spawn(
+        tasks,
+        bytes 3145728,
+        End(input: take br, output: take bw, calls, until),
+        answers,
+    )
+    let mut client = task.spawn(
+        tasks,
+        bytes 3145728,
+        End(input: take ar, output: take aw, calls, until),
+        asks,
+    )
+    let asked = task.join(take client)
+    let answered = task.join(take server)
+    task.cancel(mut ticker)
+    task.cancel(mut service)
+    let _ = task.join(take service)
+    let _ = task.join(take ticker)
+    match asked {
+        Ok(take outcome) => outcome?,
+        Error(_) => return Error("the client failed"),
+    }
+    match answered {
+        Ok(take outcome) => outcome,
+        Error(_) => Error("the server failed"),
+    }
+}
+
+/// The peer opens a stream as soon as its own last frame has ended another. Both ends have sent
+/// all by then, so the new stream has a place whatever the application here has yet to do.
+@test
+fn a_stream_behind_an_ended_one_has_a_place(tasks: Tasks) -> Result[(), ()] waits {
+    let mut c = std.prop.config()
+    c.cases = 40
+    c.case_bytes = 12582912
+    std.prop.check_tasks(
+        tasks,
+        (),
+        c,
+        std.prop.map(
+            std.prop.pair(
+                std.prop.triple(
+                    std.prop.u64_in(1, 4),
+                    std.prop.u64_in(1, yamux.QUANTUM),
+                    std.prop.u64_in(0, 4096),
+                ),
+                std.prop.pair(std.prop.u64_in(0, 1), std.prop.u64_in(100, 1500)),
+            ),
+            fn(t: ((u64, u64, u64), (u64, u64))) -> Calls {
+                let ((slots, sent, replied), (upload, fragment)) = t
+                Calls(
+                    slots: slots,
+                    sent: sent,
+                    replied: replied,
+                    upload: upload == 1,
+                    fragment: fragment,
+                )
+            },
+        ),
+        followed,
     )
 }

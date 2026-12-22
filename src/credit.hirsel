@@ -16,6 +16,13 @@ fn whole() -> Window {
     Window(credit: WINDOW, buffered: 0, consumed: 0, extra: 0)
 }
 
+/// What a place pays for: a window and a send slot.
+const PLACE: u64 = WINDOW + QUANTUM
+
+/// Unread bytes of ended streams that take no place. One read of the carrier can end streams and
+/// open as many behind them before the application gets to read.
+const TAIL: u64 = 65536
+
 /// Storage a loan takes beside its bytes. Unread bytes can start and end inside a block, which costs
 /// up to two more, and the table of blocks fits in a third.
 const LOAN: u64 = 49152
@@ -76,6 +83,20 @@ fn reclaim(w: Window, spare: u64) -> u64 {
     } else {
         spare + w.extra + LOAN
     }
+}
+
+/// What an ended stream's `stored` bytes take beside its loan.
+fn leftover(w: Window, stored: u64) -> u64 {
+    match int.checked_sub(stored, reclaim(w, 0)) {
+        Some(rest) => rest,
+        None => 0,
+    }
+}
+
+/// Whether one more stream fits. `taken` is a `PLACE` for each live one and the leftovers of ended
+/// ones, and `places` the storage of all places.
+fn fits(taken: u64, places: u64) -> bool {
+    taken + PLACE <= places + TAIL
 }
 
 /// Commits credit to a body of `n` bytes. `None` is a peer that exceeded its window.
