@@ -102,6 +102,7 @@ type Cut: send + plain {
 }
 
 type Writer: send {
+    report: Sender[Result[(), String]],
     output: WriteHalf,
     until: Until,
 }
@@ -117,15 +118,54 @@ fn busy() -> (yamux.Connection, u32, u32) {
     (take c, sent, queued)
 }
 
+// A cancellation between sends ends the task before flush can return.
+// In that case the owner must disconnect the half-written connection itself.
+resource type Writing grant bytes 65536 {
+    c: yamux.Connection,
+    output: WriteHalf,
+    until: Until,
+    sent: u32,
+    queued: u32,
+    report: Sender[Result[(), String]],
+    returned: bool,
+} drop(w) {
+    let checked = if !w.returned && yamux.disconnect(mut w.c) != Error(Uncertain) {
+        Error("a cancelled write is not uncertain")
+    } else {
+        check_lost(mut w.c, mut w.output, w.until, w.sent, w.queued)
+    }
+    let _ = channel.try_send(w.report, take checked)
+}
+
 /// Waits in the middle of the first body until the fault ends the write.
 fn interrupted(take w: Writer) -> Result[(), String] waits {
-    let Writer(output: take output, until) = take w
-    let mut output = take output
+    let Writer(output: take output, until, report: take report) = take w
     let (take c, sent, queued) = busy()
-    let mut c = take c
-    if tcp.flush(mut c, mut output, until) != Error(Uncertain) {
+    let mut writing = result
+        .unwrap(Writing(
+        c: take c,
+        output: take output,
+        until,
+        sent,
+        queued,
+        report: take report,
+        returned: false,
+    ))
+    let flushed = tcp.flush(mut writing.c, mut writing.output, until)
+    writing.returned = true
+    if flushed != Error(Uncertain) {
         return Error("a cut write is not uncertain")
     }
+    Ok(())
+}
+
+fn check_lost(
+    mut c: yamux.Connection,
+    mut output: WriteHalf,
+    until: Until,
+    sent: u32,
+    queued: u32,
+) -> Result[(), String] waits {
     if yamux.poll_output(mut c) != None || tcp.flush(mut c, mut output, until) != Ok(()) {
         return Error("output follows a partial frame")
     }
@@ -169,10 +209,14 @@ fn cut_write(take input: std.prop.Case[Cut, ()]) -> Result[(), String] waits {
     let socket = result.unwrap(host.connect(network, addr, until))
     let (take remote, from) = result.unwrap(host.accept(mut listener, until))
     let (take unused, take output) = net.split(take socket)
+    let (
+        report,
+        checked,
+    ): (Sender[Result[(), String]], Receiver[Result[(), String]]) = channel.new(1)
     let mut writer = task.spawn(
         tasks,
         bytes 2097152,
-        Writer(output: take output, until),
+        Writer(output: take output, until, report: take report),
         interrupted,
     )
     let mut c = result.unwrap(yamux.new(false, result.unwrap(yamux.reservation(2)), 2))
@@ -197,7 +241,24 @@ fn cut_write(take input: std.prop.Case[Cut, ()]) -> Result[(), String] waits {
     let outcome = match task.join(take writer) {
         Ok(Ok(())) => Ok(()),
         Ok(Error(take why)) => Error(take why),
-        Error(_) => Error("the writer failed"),
+        Error(Cancelled(causes)) => {
+            let Cancel = cut.fault else {
+                return Error("unexpected writer cancellation")
+            }
+            let mut count = 0u64
+            for cause in causes {
+                let Cancelled = cause.kind else {
+                    return Error("writer cleanup failed")
+                }
+                count += 1
+            }
+            if count == 1 {
+                Ok(())
+            } else {
+                Error("expected one cancellation")
+            }
+        },
+        Error(Failed(causes)) => Error("the writer failed: \(task.causes_text(causes))"),
     }
     let ended = yamux.disconnect(mut c)
     task.cancel(mut ticker)
@@ -205,6 +266,10 @@ fn cut_write(take input: std.prop.Case[Cut, ()]) -> Result[(), String] waits {
     let _ = task.join(take service)
     let _ = task.join(take ticker)
     outcome?
+    let Ok(take receipt) = channel.try_receive(checked) else {
+        return Error("missing writer cleanup report")
+    }
+    receipt?
     if ended != Error(Truncated) {
         return Error("a partial frame passed as a clean end")
     }
