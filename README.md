@@ -1,6 +1,6 @@
 # Peer-to-peer wire protocols
 
-This local Hirsel package supplies independent codecs and byte-driven engines. It has no authenticated transport. Use an authenticated channel before releasing application data or trusting peer declarations. The sole dependency is the toolchain standard library.
+This local Hirsel package supplies independent codecs and byte-driven engines. It has no authenticated transport. Use an authenticated channel before releasing application data or trusting peer declarations. Beyond the toolchain standard library it depends only on [`hirsel.ai/proto`](https://github.com/hirsel-lang/proto), which reads the protobuf fields.
 
 ## Addresses and identity
 
@@ -18,7 +18,7 @@ This local Hirsel package supplies independent codecs and byte-driven engines. I
 * Move an output buffer into `wire.writer`, offer `wire.remaining` to the transport and call `wire.advance` with the actual number written. Zero progress preserves the suffix. An excessive count fails without advancing. Keep the writer across stalls and finish its suffix before polling another frame.
 * `wire.reader` accepts Noise, Identify, Ping or Token. Each `wire.feed` returns at most one body and advances the caller's offset. Continue on remaining bytes. At EOF check `wire.finish` for a partial frame. Discard a failed reader.
 * `ping.feed` echoes each complete 32-byte block. The initiator supplies its own random challenge and checks `ping.matches`. `identify.frame` writes one delimited message. Pass each body to `identify.decode` with the authenticated PeerId. It checks every present key and supports separate signed-record frames. Addresses and signed records remain unverified raw bytes. The message limit is 4096 bytes.
-* The shared protobuf reader accepts unknown varint, fixed32, fixed64 and length-delimited fields and skips them. It rejects groups and malformed lengths. Outer protobuf varints can occupy ten bytes. Repeated identity keys and Noise signatures are refused. The wire subset is local because the reference proto package's pinned bitpack dependency uses an incompatible package encoding.
+* `hirsel.ai/proto`'s reader accepts unknown varint, fixed32, fixed64 and length-delimited fields and skips them. It rejects groups and malformed lengths. A field tag can occupy five bytes and any other varint ten. Repeated identity keys and Noise signatures are refused.
 
 ## Yamux ownership and funding
 
@@ -53,7 +53,7 @@ Live XX stops at the first key derivation. The missing operations must keep ever
 
 ## Offline evidence
 
-Run `hirsel check --frozen`, `hirsel fmt --check .` and `hirsel test --frozen --rerun --all --grant Tasks -j 2`. Only the simulated TCP test requires Tasks. No real network grants are needed.
+Run `hirsel check --frozen`, `hirsel fmt --check .` and `hirsel test --frozen --rerun --all --grant Tasks -j 2`. Only the simulated TCP test requires Tasks. No real network grants are needed. Every command here reads the locked `proto` and `bitpack` from the package store; add `--package-store STORE` if yours is not the default. CI builds one with the shared `hirsel-package-store` action.
 
 * [libp2p specs](https://github.com/libp2p/specs/tree/5f432e114507f910297e3c1093c0b9e0eed9a1f6) supply four public keys, PeerId examples, the Yamux header layout and Noise schema. The key hashes use independent SHA-256 expectations. [Multiaddr codes](https://github.com/multiformats/multiaddr/blob/7a0710a4a2a425f9280a148561a3ff5af80aa2f5/protocols.csv) determine the address fixtures.
 * Yamux frames and the [Identify](https://github.com/libp2p/go-libp2p/blob/5ab8b55a7ce45e68d1b568c73ba762a0f266e2c5/p2p/protocol/identify/pb/identify.proto) and [Noise](https://github.com/libp2p/go-libp2p/blob/5ab8b55a7ce45e68d1b568c73ba762a0f266e2c5/p2p/security/noise/pb/payload.proto) protobuf fixtures were assembled independently from the pinned layouts. The sequential-byte signature exercises framing only. The separate signature fixture was signed offline with Python cryptography Ed25519 over the domain prefix and RFC 7748 Alice public key. Only public values are retained.

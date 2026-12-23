@@ -54,7 +54,7 @@ fn extensions(mut p: Payload, data: Bytes) -> Result[(), wire.Error] {
     while at < list.len(data) {
         let (field, kind, start) = wire.field(data, mut at)?
         let raw = list.slice(data, start, at)
-        if field <= 2 && kind != 2 {
+        if field <= 2 && kind != Len {
             return Error(Malformed)
         }
         if field == 1 {
@@ -80,7 +80,7 @@ pub fn decode(data: Bytes) -> Result[Payload, wire.Error] {
     while at < list.len(data) {
         let (field, kind, start) = wire.field(data, mut at)?
         let raw = list.slice(data, start, at)
-        if (field <= 2 || field == 4) && kind != 2 {
+        if (field <= 2 || field == 4) && kind != Len {
             return Error(Malformed)
         }
         match field {

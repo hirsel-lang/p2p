@@ -135,46 +135,24 @@ pkg fn put(mut out: Bytes, field: u8, value: Bytes, limit: u64) -> Result[(), Er
     Ok(())
 }
 
-fn number(data: Bytes, mut at: u64) -> Result[u64, Error] {
-    let mut x = 0u64
-    for i in 0u64 .. 10 {
-        if at >= list.len(data) {
-            return Error(Truncated)
-        }
-        let b = data[at]
-        at += 1
-        if i == 9 && b > 1 {
-            return Error(Malformed)
-        }
-        x |= (int.widen(b & 127) : u64) << (7 * i)
-        if b < 128 {
-            return Ok(x)
-        }
+/// Reads one field's number, wire type and value start, and moves `at` past its value.
+pkg fn field(data: Bytes, mut at: u64) -> Result[(u32, proto.wire.WireType, u64), Error] {
+    let end = list.len(data)
+    let (number, kind) = proto.wire.read_tag(data, mut at, end) ?=> refusal
+    let mut start = at
+    if kind == Len {
+        let _ = proto.wire.read_varint(data, mut start, end) ?=> refusal
     }
-    Error(Malformed)
+    proto.wire.skip(data, mut at, end, kind) ?=> refusal
+    Ok((number, kind, start))
 }
 
-pkg fn field(data: Bytes, mut at: u64) -> Result[(u64, u64, u64), Error] {
-    let tag = number(data, mut at)?
-    if tag < 8 || tag > 0xffffffff {
-        return Error(Malformed)
+fn refusal(take e: proto.wire.Error) -> Error {
+    match e {
+        Truncated(..) => Truncated,
+        LengthOverrun(..) => Truncated,
+        _ => Malformed,
     }
-    let n: u64 = match tag & 7 {
-        0 => {
-            let _ = number(data, mut at)?
-            0
-        },
-        1 => 8,
-        2 => number(data, mut at)?,
-        5 => 4,
-        _ => return Error(Malformed),
-    }
-    if n > list.len(data) - at {
-        return Error(Truncated)
-    }
-    let start = at
-    at += n
-    Ok((tag >> 3, tag & 7, start))
 }
 
 pkg fn text(raw: Bytes) -> Result[String, Error] {

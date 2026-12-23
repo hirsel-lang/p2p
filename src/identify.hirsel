@@ -67,7 +67,7 @@ pub fn decode(data: Bytes, expected_peer: Bytes) -> Result[Message, wire.Error] 
     let mut at = 0u64
     while at < list.len(data) {
         let (field, kind, start) = wire.field(data, mut at)?
-        if (field <= 6 || field == 8) && kind != 2 {
+        if (field <= 6 || field == 8) && kind != Len {
             return Error(Malformed)
         }
         let raw = list.slice(data, start, at)

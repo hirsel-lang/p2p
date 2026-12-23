@@ -1,12 +1,28 @@
 // hirsel.lock: written by hirsel; do not edit.
 pkg_v1.Lock(
     packages: [
-        ("hirsel.ai/p2p@1", LockRow(
-            kind: Member(
-                version: "1.0.0",
-                dir: ".",
+        ("hirsel.ai/bitpack@1", LockRow(
+            kind: Published(
+                version: "1.1.2",
+                root: "sha256:e6b28211153315640fa2714d25e006781507a5a3558fdad70bd1ad792d6a1ef4",
+                source: Via("hirsel.ai/proto@1"),
             ),
             edges: ["std@1"],
+        )),
+        ("hirsel.ai/p2p@1", LockRow(
+            kind: Member(
+                version: "1.0.1",
+                dir: ".",
+            ),
+            edges: ["hirsel.ai/proto@1", "std@1"],
+        )),
+        ("hirsel.ai/proto@1", LockRow(
+            kind: Published(
+                version: "1.0.4",
+                root: "sha256:477ebc128697880621ace48df0e915b4c28ab21c341a1f16af1e62922d2d6000",
+                source: Git(url: "https://github.com/hirsel-lang/proto", rev: "34dbae0632c949fb2021ab467083724cce238bdd", dir: Some("proto")),
+            ),
+            edges: ["hirsel.ai/bitpack@1", "std@1"],
         )),
         ("local/interop@1", LockRow(
             kind: Member(

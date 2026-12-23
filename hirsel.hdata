@@ -1,6 +1,6 @@
 pkg_v1.Workspace(members: ["tools", "tools/kubo", "tools/mixed"], root_package: Some(Package(
     name: "hirsel.ai/p2p",
-    version: "1.0.0",
+    version: "1.0.1",
     min_hirsel: "0.6.0",
     description: Some("Peer addressing, negotiation, Yamux streams and Noise wire formats."),
     charge: ChargeV1,
@@ -21,6 +21,13 @@ pkg_v1.Workspace(members: ["tools", "tools/kubo", "tools/mixed"], root_package: 
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("proto", Published(
+            package: "hirsel.ai/proto",
+            major: 1,
+            root: "sha256:477ebc128697880621ace48df0e915b4c28ab21c341a1f16af1e62922d2d6000",
+            locator: Git(url: "https://github.com/hirsel-lang/proto", rev: "34dbae0632c949fb2021ab467083724cce238bdd", dir: Some("proto")),
+            authority: [],
+        )),
     ],
     tests: Some(Tests(
         sources: [
