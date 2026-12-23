@@ -324,7 +324,7 @@ fn apart(
     }
     let reports: std.codec.Codec[Result[carrier.Report, String]] = std.codec.of()
     let theirs = std.codec.decode(reports, raw) ?=> |_| "the server sent no report"
-    let server = take theirs ?=> |e| "server: \(e)"
+    let server = theirs ?=> |e| "server: \(e)"
     let mut packets: Option[capture.Packets] = None
     if let Some(name) = o.capture {
         let ways: List[
