@@ -857,14 +857,17 @@ pub fn turn(mut p: Peer, now: u64) -> Result[(), p2p.yamux.Error] {
 
 /// The next bytes to write. Window updates wait `credit_delay_ns` here when the case asks.
 pub fn output(mut p: Peer, now: u64) -> Result[Option[Bytes], p2p.yamux.Error] {
-    if let Some((at, _)) = deque.front(p.held_back) {
-        if at <= now {
-            let Some((_, frame)) = deque.pop_front(mut p.held_back) else {
-                fail("the front was there")
-            }
-            tap.pass(mut p.went, frame)
-            return Ok(Some(take frame))
+    let ready = if let Some((at, _)) = deque.front(p.held_back) {
+        at <= now
+    } else {
+        false
+    }
+    if ready {
+        let Some((_, frame)) = deque.pop_front(mut p.held_back) else {
+            fail("the front was there")
         }
+        tap.pass(mut p.went, frame)
+        return Ok(Some(take frame))
     }
     loop {
         fill(mut p, now)?
