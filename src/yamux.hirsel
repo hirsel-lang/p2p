@@ -80,6 +80,10 @@ pub opaque type Connection {
     slots: u64,
     pending_max: u64,
     streams: List[Stream],
+    stream_index: Map[u32, u64],
+    taken: u64,
+    pending_in: u64,
+    pending_out: u64,
     /// Local streams whose SYN is not sent, oldest first. The first `placed` are in `streams`. They
     /// stay out of `control`, where they would crowd out the replies a peer is owed.
     line: List[u32],
@@ -148,6 +152,7 @@ pub fn reservation(count: u64) -> Result[u64, Error] {
     Ok(
         fixed(count)
             + TAIL
+            + option.unwrap(charge.map(bytes[u32], bytes[u64], 4 * count))
             + option.unwrap(charge.seq(bytes[Stream], 2 * count))
             + count
                 * (
@@ -187,6 +192,10 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         slots: slots,
         pending_max: pending_max,
         streams: [],
+        stream_index: map.new(),
+        taken: 0,
+        pending_in: 0,
+        pending_out: 0,
         line: [],
         placed: 0,
         local_next: if client {
@@ -252,19 +261,24 @@ fn stored(s: Stream) -> u64 {
     s.head + s.window.buffered + blocks + table
 }
 
+fn occupied(s: Stream) -> u64 {
+    if over(s) {
+        leftover(s.window, stored(s))
+    } else {
+        PLACE
+    }
+}
+
+fn ended_stream(mut c: Connection, i: u64, before: u64) {
+    trim(mut c.streams[i])
+    c.taken = c.taken - before + occupied(c.streams[i])
+}
+
 /// Whether no stream can open. An ended one gives up its place at once, because the peer may open
 /// the next right behind its last frame. Until the caller releases it, it keeps a row, and its
 /// unread bytes count towards places.
 fn full(c: Connection) -> bool {
-    let mut taken = 0u64
-    for s in c.streams {
-        taken += if over(s) {
-            leftover(s.window, stored(s))
-        } else {
-            PLACE
-        }
-    }
-    !fits(taken, c.slots * PLACE) || active(c) == 2 * c.slots
+    !fits(c.taken, c.slots * PLACE) || active(c) == 2 * c.slots
 }
 
 pub fn draining(c: Connection) -> bool {
@@ -272,13 +286,22 @@ pub fn draining(c: Connection) -> bool {
 }
 
 pub fn pending(c: Connection, inbound: bool) -> u64 {
-    let mut count = 0u64
-    for s in c.streams {
-        if s.pending && s.inbound == inbound {
-            count += 1
+    if inbound {
+        c.pending_in
+    } else {
+        c.pending_out
+    }
+}
+
+fn clear_pending(mut c: Connection, i: u64) {
+    if c.streams[i].pending {
+        c.streams[i].pending = false
+        if c.streams[i].inbound {
+            c.pending_in -= 1
+        } else {
+            c.pending_out -= 1
         }
     }
-    count
 }
 
 /// Takes a peer ID of the right parity. `false` is one that was used, or skipped and then displaced
@@ -300,14 +323,16 @@ fn claim(mut c: Connection, id: u32) -> bool {
         }
         c.remote_last = id
     } else {
-        let mut i = list.len(c.skipped)
-        while i > 0 && c.skipped[i - 1].first > id {
-            i -= 1
-        }
-        if i == 0 || c.skipped[i - 1].last < id {
+        let i = std.list.partition_point(
+            c.skipped,
+            id,
+            fn(g: Gap, key: u32) -> bool noalloc {
+                g.last < key
+            },
+        )
+        if i == list.len(c.skipped) || c.skipped[i].first > id {
             return false
         }
-        i -= 1
         let last = c.skipped[i].last
         if c.skipped[i].first == id {
             if last == id {
@@ -329,8 +354,20 @@ fn claim(mut c: Connection, id: u32) -> bool {
 }
 
 fn add(mut c: Connection, id: u32, inbound: bool) {
+    let index = active(c)
     let room = list.capacity(c.streams)
-    if active(c) == room {
+    if room == 0 || (index == 0 && 4 * c.slots > KEPT) {
+        // At most two rows per slot. Half-empty maps compact in place under churn.
+        map.reserve(mut c.stream_index, 4 * c.slots)
+    }
+    map.insert(mut c.stream_index, id, index)
+    c.taken += PLACE
+    if inbound {
+        c.pending_in += 1
+    } else {
+        c.pending_out += 1
+    }
+    if index == room {
         list.reserve(mut c.streams, order.min(2 * c.slots, order.max(4, 2 * room)))
     }
     list.push(
@@ -356,15 +393,16 @@ fn add(mut c: Connection, id: u32, inbound: bool) {
 }
 
 fn find(c: Connection, id: u32) -> Result[u64, Error] {
-    for i in 0u64 .. active(c) {
-        if c.streams[i].id == id {
-            return Ok(i)
-        }
+    match map.get(c.stream_index, id) {
+        Some(i) => Ok(i),
+        None => Error(Unknown),
     }
-    Error(Unknown)
 }
 
 fn remove(mut c: Connection, i: u64) {
+    clear_pending(mut c, i)
+    c.taken -= occupied(c.streams[i])
+    let _ = map.remove(mut c.stream_index, c.streams[i].id)
     c.spare = reclaim(c.streams[i].window, c.spare)
     if small(c.streams[i]) {
         c.calm = 0
@@ -372,8 +410,12 @@ fn remove(mut c: Connection, i: u64) {
     let last = active(c) - 1
     if i != last {
         list.swap(mut c.streams, i, last)
+        map.insert(mut c.stream_index, c.streams[i].id, i)
     }
     let _ = list.pop(mut c.streams)
+    if last == 0 && 4 * c.slots > KEPT {
+        c.stream_index = map.new()
+    }
     if last == 0 && list.capacity(c.streams) > KEPT {
         c.streams = []
     }
@@ -388,12 +430,18 @@ fn abandoned(c: Connection, i: u64) -> bool {
 }
 
 fn place_in_line(c: Connection, id: u32) -> Option[u64] {
-    for i in 0u64 .. list.len(c.line) {
-        if c.line[i] == id {
-            return Some(i)
-        }
+    let i = std.list.partition_point(
+        c.line,
+        id,
+        fn(x: u32, key: u32) -> bool noalloc {
+            x < key
+        },
+    )
+    if i < list.len(c.line) && c.line[i] == id {
+        Some(i)
+    } else {
+        None
     }
-    None
 }
 
 /// Gives free places to waiting streams, before a peer's next SYN can take them.
@@ -485,7 +533,7 @@ pub fn accept_stream(mut c: Connection) -> Result[u32, Error] {
     }
     let i = find(c, next)?
     enqueue(mut c, 1, ACK, next, 0)?
-    c.streams[i].pending = false
+    clear_pending(mut c, i)
     Ok(next)
 }
 
@@ -673,7 +721,7 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
         }
         c.streams[i].local_fin = fin
         if fin && c.streams[i].remote_fin {
-            trim(mut c.streams[i])
+            ended_stream(mut c, i, PLACE)
         }
         // A FIN left for the next round would hold back the end of every stream in a large batch.
         c.turn = if c.streams[i].closing && !fin {

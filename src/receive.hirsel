@@ -35,9 +35,10 @@ cold fn first(mut s: Stream) {
 
 /// Marks that the peer has sent all.
 fn complete(mut c: Connection, i: u64) {
+    let before = occupied(c.streams[i])
     c.streams[i].remote_fin = true
     if c.streams[i].local_fin {
-        trim(mut c.streams[i])
+        ended_stream(mut c, i, before)
         seat(mut c)
     }
 }
@@ -122,10 +123,12 @@ pub fn recv(mut c: Connection, id: u32, max_bytes: u64) -> Result[Bytes, Error] 
     if n == 0 && !c.streams[i].remote_fin {
         return Error(Blocked)
     }
+    let before = occupied(c.streams[i])
     c.streams[i].window = window
     let out = unload(mut c.streams[i], n)
     noted(mut c, i, n)
     if n > 0 && over(c.streams[i]) {
+        c.taken = c.taken - before + occupied(c.streams[i])
         seat(mut c)
     }
     Ok(take out)
@@ -204,12 +207,14 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
         if c.streams[i].pending && c.streams[i].inbound {
             remove(mut c, i)
         } else {
+            c.taken -= occupied(c.streams[i])
             c.streams[i].reset = Some(h.value)
-            c.streams[i].pending = false
+            clear_pending(mut c, i)
             c.streams[i].rx = deque.new()
             c.streams[i].head = 0
             c.streams[i].tx = None
             c.streams[i].window = discard(c.streams[i].window)
+            c.taken += occupied(c.streams[i])
             seat(mut c)
         }
         return Ok(())
@@ -223,7 +228,7 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
         if c.streams[i].inbound || !c.streams[i].pending {
             return Error(Protocol)
         }
-        c.streams[i].pending = false
+        clear_pending(mut c, i)
         seat(mut c)
     }
     if h.kind == 1 {

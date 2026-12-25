@@ -13,3 +13,96 @@ fn last_stream_ids() {
         assert(!draining(c) && active(c) == 1)
     }
 }
+
+fn check_stream_table(c: Connection) {
+    assert(map.len(c.stream_index) == active(c))
+    let mut incoming = 0u64
+    let mut outgoing = 0u64
+    let mut taken = 0u64
+    for i in 0u64 .. active(c) {
+        let s = c.streams[i]
+        assert(option.copied(map.get(c.stream_index, s.id)) == Some(i))
+        if s.pending {
+            if s.inbound {
+                incoming += 1
+            } else {
+                outgoing += 1
+            }
+        }
+        taken += if s.reset != None || (s.local_fin && s.remote_fin) {
+            leftover(s.window, stored(s))
+        } else {
+            PLACE
+        }
+    }
+    assert(c.taken == taken)
+    assert(pending(c, true) == incoming && pending(c, false) == outgoing)
+    assert(full(c) == (!fits(taken, c.slots * PLACE) || active(c) == 2 * c.slots))
+}
+
+@test
+fn interleaved_stream_table_matches_scan() {
+    let mut rng = std.rand.new(0x73747265616d, 7)
+    for slots in [1u64, 2u64, 8u64, 33u64, 128u64, 256u64] {
+        let mut c = result.unwrap(new(true, result.unwrap(reservation(slots)), slots))
+        let mut peer = 0u32
+        for _ in 0u64 .. slots {
+            let _ = result.unwrap(open_stream(mut c))
+            check_stream_table(c)
+            let _ = option.unwrap(poll_output(mut c))
+            check_stream_table(c)
+        }
+        for _ in 0u64 .. 4096 {
+            let op = std.rand.below(mut rng, 16)
+            if op == 0 || active(c) == 0 {
+                let _ = open_stream(mut c)
+            } else if op == 1 && !full(c) {
+                peer += 2
+                result.unwrap(feed(mut c, packet(1, SYN, peer, 0)))
+            } else if op == 2 {
+                let _ = accept_stream(mut c)
+            } else if op < 6 {
+                let _ = poll_output(mut c)
+            } else {
+                let i = std.rand.below(mut rng, active(c))
+                let id = c.streams[i].id
+                if c.streams[i].reset != None {
+                    result.unwrap(release(mut c, id))
+                } else if op == 6 {
+                    let _ = reset(mut c, id, 0)
+                } else if place_in_line(c, id) != None {
+                    let _ = poll_output(mut c)
+                } else if op == 7 {
+                    result.unwrap(feed(mut c, packet(1, RST, id, 42)))
+                } else if c.streams[i].pending && !c.streams[i].inbound {
+                    result.unwrap(feed(mut c, packet(1, ACK, id, 0)))
+                } else if op == 8 {
+                    result.unwrap(feed(mut c, packet(1, 0, id, 1)))
+                } else if op == 9 {
+                    let _ = send(mut c, id, b"out")
+                } else if op == 10 {
+                    let _ = close(mut c, id)
+                } else if op == 11 {
+                    result.unwrap(feed(mut c, packet(1, FIN, id, 0)))
+                } else if op == 12 {
+                    let _ = release(mut c, id)
+                } else if op == 13 && !c.streams[i].remote_fin {
+                    let mut data = packet(0, FIN, id, 5)
+                    list.append(mut data, b"input")
+                    result.unwrap(feed(mut c, data))
+                } else {
+                    let _ = recv(mut c, id, 3)
+                }
+            }
+            check_stream_table(c)
+        }
+        let _ = disconnect(mut c)
+        check_stream_table(c)
+        while active(c) > 0 {
+            let id = c.streams[0].id
+            result.unwrap(release(mut c, id))
+            check_stream_table(c)
+        }
+        assert(list.capacity(c.streams) <= KEPT)
+    }
+}
