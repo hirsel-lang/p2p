@@ -44,19 +44,10 @@ fn dns(data: Bytes) -> Result[(), Error] {
 }
 
 fn port(data: Bytes) -> Result[u16, Error] {
-    if list.len(data) > 5 || (list.len(data) > 1 && data[0] == 48) {
+    if list.len(data) > 5 || (list.len(data) > 1 && data[0] == b'0') {
         return Error(Invalid)
     }
-    let mut x = 0u64
-    for b in data {
-        if b < 48 || b > 57 {
-            return Error(Invalid)
-        }
-        x = x * 10 + int.widen(b - 48)
-    }
-    if x > 65535 {
-        return Error(Invalid)
-    }
+    let x = std.int.parse_decimal_span(data, 0, list.len(data), 65535) ?=> |_| Invalid
     Ok(int.narrow(x))
 }
 

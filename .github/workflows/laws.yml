@@ -24,6 +24,7 @@ jobs:
       seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
       tests: |-
         . --grant Tasks
+        tools --grant Tasks --grant Clock --grant 'Net=Connect 127.0.0.1/32 1-65535;Listen 127.0.0.1/32 0-65535'
         tools/mixed --grant Tasks
       required: |-
         hirsel.ai/p2p@1/vectors/addresses
@@ -88,12 +89,14 @@ jobs:
         local/mixed@1/laws/only_a_whole_capture_is_counted
         local/mixed@1/laws/unread_streams_do_not_stop_a_read_one
         hirsel.ai/p2p@1/streams/streams_opened_after_one_leaves_finish_in_order
-      floors: '{". --grant Tasks":44,"tools/mixed --grant Tasks":1}'
+        local/interop@1/synthetic_peer_laws/identify_loopback
+        local/interop@1/synthetic_peer_laws/multistream_loopback
+        local/interop@1/synthetic_peer_laws/negative_loopback
+        local/interop@1/synthetic_peer_laws/ping_loopback
+        local/interop@1/synthetic_peer_laws/yamux_loopback
+      floors: '{". --grant Tasks":44,"tools --grant Tasks --grant Clock --grant ''Net=Connect 127.0.0.1/32 1-65535;Listen 127.0.0.1/32 0-65535''":5,"tools/mixed --grant Tasks":1}'
       corpus: |-
         . --grant Tasks --exact hirsel.ai/p2p@1/vectors/addresses
       corpus-required: |-
         hirsel.ai/p2p@1/vectors/addresses
       corpus-floors: '{". --grant Tasks --exact hirsel.ai/p2p@1/vectors/addresses":1}'
-      checks: |
-        hirsel build tools --frozen --grant Clock --grant Stdout --grant 'Net=Connect 127.0.0.1/32 1-65535;Listen 127.0.0.1/32 0-65535' -o endpoint
-        python3 -I tools/interop_synthetic_peer.py endpoint

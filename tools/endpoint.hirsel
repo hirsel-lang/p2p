@@ -88,7 +88,7 @@ fn public_key() -> Bytes {
     take key
 }
 
-fn identify(mut io: Link, client: bool, wrong: bool, out: Stdout) waits {
+fn identify(mut io: Link, client: bool, wrong: bool) -> Bytes waits {
     if !client {
         let _ = select_protocol(mut io, false, p2p.identify.PROTOCOL, 0)
         let mut m = p2p.identify.empty()
@@ -96,12 +96,13 @@ fn identify(mut io: Link, client: bool, wrong: bool, out: Stdout) waits {
         m.protocols = [p2p.ping.PROTOCOL, p2p.identify.PROTOCOL]
         m.agent_version = "synthetic/1"
         write(mut io, result.unwrap(p2p.identify.frame(m)))
-        return
+        return []
     }
     let mut chunk = select_protocol(mut io, true, p2p.identify.PROTOCOL, 5)
     let mut reader = p2p.wire.reader(Identify)
     let mut peer: Bytes = [0, 36]
     list.append(mut peer, public_key())
+    let mut framed: Bytes = []
     loop {
         let mut at = 0u64
         let body = result.unwrap(p2p.wire.feed(mut reader, chunk, mut at))
@@ -111,19 +112,19 @@ fn identify(mut io: Link, client: bool, wrong: bool, out: Stdout) waits {
             if wrong {
                 let Error(WrongPeer) = parsed else {
                     assert(false)
-                    return
+                    return []
                 }
             } else {
                 let m = result.unwrap(take parsed)
                 assert(m.public_key == public_key())
-                // Identify is one-way. Return the canonical round trip off the wire.
-                result.unwrap(stdout.write_bytes(out, result.unwrap(p2p.identify.frame(m))))
+                framed = result.unwrap(p2p.identify.frame(m))
             }
             break
         }
         chunk = read(mut io, 1)
     }
     result.unwrap(p2p.wire.finish(reader))
+    take framed
 }
 
 fn flush(mut io: Link, mut c: p2p.yamux.Connection) waits {
@@ -260,26 +261,13 @@ fn noise_size(mut io: Link) waits {
     write(mut io, legal)
 }
 
-pub fn main(n: Net, argv: Args, out: Stdout, clock: Clock) -> Result[(), Exit] waits {
-    let name = option.unwrap(args.get(argv, 0))
-    let address = option.unwrap(args.get(argv, 1))
-    let client = address != "listen"
-    let until: Until = At(clock, host.mono_ns(clock) + 10000000000)
-    let socket = if client {
-        result.unwrap(host.connect(n, result.unwrap(std.net.parse_addr(address)), until))
-    } else {
-        let (take l, bound) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
-        let mut listener = take l
-        let _ = stdout.write(out, "\(bound.port)\n")
-        let (take conn, _) = result.unwrap(host.accept(mut listener, until))
-        take conn
-    }
+pub fn run(take socket: Socket, name: String, client: bool, until: Until) -> Bytes waits {
     let (take rh, take wh) = net.split(take socket)
     let mut io = Link(r: take rh, w: take wh, until)
     if name == "ping" {
         ping(mut io, client)
     } else if name == "identify" || name == "wrong_peer" {
-        identify(mut io, client, name == "wrong_peer", out)
+        return identify(mut io, client, name == "wrong_peer")
     } else if name == "noise_size" {
         noise_size(mut io)
     } else {
@@ -299,5 +287,5 @@ pub fn main(n: Net, argv: Args, out: Stdout, clock: Clock) -> Result[(), Exit] w
             invalid(mut io, mut c, name)
         }
     }
-    Ok(())
+    []
 }

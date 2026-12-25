@@ -1,6 +1,6 @@
 # Peer-to-peer wire protocols
 
-This local Hirsel package supplies independent codecs and byte-driven engines. It has no authenticated transport. Use an authenticated channel before releasing application data or trusting peer declarations. Beyond the toolchain standard library it depends only on [`hirsel.ai/proto`](https://github.com/hirsel-lang/proto), which reads the protobuf fields.
+This local Hirsel package supplies independent codecs and byte-driven engines. It has no authenticated transport. Use an authenticated channel before releasing application data or trusting peer declarations. Beyond the toolchain standard library it depends only on [`hirsel.ai/proto`](https://github.com/hirsel-lang/proto) and [`hirsel.ai/encodings`](https://github.com/hirsel-lang/encodings).
 
 ## Addresses and identity
 
@@ -62,16 +62,15 @@ Run `hirsel check --frozen`, `hirsel fmt --check .` and `hirsel test --frozen --
 
 ## Synthetic loopback interoperability
 
-From the package root, build the local endpoint and run the independent peer.
+From the package root, run the loopback wire laws:
 
 ```sh
-hirsel build tools --frozen --grant Clock --grant Stdout --grant 'Net=Connect 127.0.0.1/32 1-65535;Listen 127.0.0.1/32 0-65535' -o endpoint
-python3 tools/interop_synthetic_peer.py endpoint
+hirsel test tools --frozen --all --grant Tasks --grant Clock --grant 'Net=Connect 127.0.0.1/32 1-65535;Listen 127.0.0.1/32 0-65535'
 ```
 
-Only the endpoint receives a loopback Net grant. Each case opens a fresh TCP connection on 127.0.0.1 with a kernel-assigned port.
+Each case opens a fresh TCP connection on 127.0.0.1 with a kernel-assigned port.
 
-The Python peer encodes public wire formats independently. Both roles exercise multistream listing and fallback, split Ping and Identify, and [Yamux](https://github.com/hashicorp/yamux/blob/master/spec.md) stream and connection control. The endpoint forces one-byte reads for small frames and combines selection with the first five payload bytes in a single feed where applicable. This keeps the split and over-read checks independent of TCP packet boundaries. The Identify receiver returns its re-encoding on stdout so that the protocol stays one-way.
+The synthetic peer encodes public wire formats independently in pure Hirsel. Both roles exercise multistream listing and fallback, split Ping and Identify, and [Yamux](https://github.com/hashicorp/yamux/blob/master/spec.md) stream and connection control. The endpoint forces one-byte reads for small frames and combines selection with the first five payload bytes in a single feed where applicable. This keeps the split and over-read checks independent of TCP packet boundaries. The Identify receiver returns its re-encoding out of band so that the protocol stays one-way.
 
 These tests use public identity fixtures and plaintext streams. Noise coverage is limited to the two-byte length boundary. The checks establish neither authenticated transport nor compatibility with a deployed peer.
 

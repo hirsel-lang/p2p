@@ -53,70 +53,12 @@ pub fn digest(data: Bytes) -> Result[(u64, Bytes), Error] {
     Ok((code, clone(list.slice(data, at, list.len(data)))))
 }
 
-const ALPHABET: String = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-
-fn convert(input: Bytes, encode: bool) -> Result[Bytes, Error] {
-    let alphabet = string.as_bytes(ALPHABET)
-    let (base, radix, zero) = if encode {
-        (256u64, 58u64, 0u8)
-    } else {
-        (58u64, 256u64, 49u8)
-    }
-    let mut zeros = 0u64
-    while zeros < list.len(input) && input[zeros] == zero {
-        zeros += 1
-    }
-    let mut digits: Bytes = []
-    for i in zeros .. list.len(input) {
-        let mut carry: u64 = int.widen(input[i])
-        if !encode {
-            carry = 0
-            while carry < 58 && alphabet[carry] != input[i] {
-                carry += 1
-            }
-            if carry == 58 {
-                return Error(Invalid)
-            }
-        }
-        for j in 0u64 .. list.len(digits) {
-            carry += base * int.widen(digits[j])
-            digits[j] = int.narrow(carry % radix)
-            carry /= radix
-        }
-        while carry > 0 {
-            list.push(mut digits, int.narrow(carry % radix))
-            carry /= radix
-        }
-    }
-    let mut out: Bytes = []
-    list.fill(
-        mut out,
-        zeros,
-        if encode {
-            49
-        } else {
-            0
-        },
-    )
-    while let Some(d) = list.pop(mut digits) {
-        list.push(
-            mut out,
-            if encode {
-                alphabet[int.widen(d)]
-            } else {
-                d
-            },
-        )
-    }
-    Ok(take out)
-}
-
 pub fn base58btc(data: Bytes) -> String {
-    result.unwrap(string.from_utf8(result.unwrap(convert(data, true))))
+    encodings.base58.encode(data, Bitcoin)
 }
 
 pub fn unbase58btc(text: String) -> Result[Bytes, Error] {
-    convert(string.as_bytes(text), false)
+    Ok(encodings.base58.decode(text, Bitcoin) ?=> |_| Invalid)
 }
 
 pub fn multibase(data: Bytes) -> String {
@@ -127,8 +69,8 @@ pub fn multibase(data: Bytes) -> String {
 
 pub fn unmultibase(text: String) -> Result[Bytes, Error] {
     let data = string.as_bytes(text)
-    if list.is_empty(data) || data[0] != 122 {
+    if list.is_empty(data) || data[0] != b'z' {
         return Error(Invalid)
     }
-    convert(list.slice(data, 1, list.len(data)), false)
+    Ok(encodings.base58.decode(string.slice(text, 1, list.len(data)), Bitcoin) ?=> |_| Invalid)
 }

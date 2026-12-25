@@ -1,0 +1,451 @@
+const HEADER: String = "/multistream/1.0.0"
+
+const MUX: String = "/yamux/1.0.0"
+
+const PING: String = "/ipfs/ping/1.0.0"
+
+const IDENTIFY: String = "/ipfs/id/1.0.0"
+
+const DATA: u8 = 0
+
+const UPDATE: u8 = 1
+
+const KEEPALIVE: u8 = 2
+
+const AWAY: u8 = 3
+
+const SYN: u16 = 1
+
+const ACK: u16 = 2
+
+const FIN: u16 = 4
+
+const RST: u16 = 8
+
+const WINDOW: u32 = 262144
+
+type PeerLink {
+    r: ReadHalf,
+    w: WriteHalf,
+    until: Until,
+}
+
+type EndpointJob: send {
+    listener: Option[Listener],
+    net: Net,
+    addr: Addr,
+    name: String,
+    client: bool,
+    until: Until,
+}
+
+fn release_write(take w: WriteHalf) {}
+
+fn exact(mut io: PeerLink, size: u64) -> Bytes waits {
+    let mut buf: Bytes = list.with_capacity(size)
+    assert(result.unwrap(std.net.read_exact(mut io.r, mut buf, size, io.until)))
+    take buf
+}
+
+fn expect(mut io: PeerLink, data: Bytes) waits {
+    assert(exact(mut io, list.len(data)) == data)
+}
+
+fn send_all(mut io: PeerLink, data: Bytes) waits {
+    result.unwrap(std.net.send_all(mut io.w, data, b"", io.until))
+}
+
+fn split(mut io: PeerLink, data: Bytes) waits {
+    for i in 0u64 .. list.len(data) {
+        send_all(mut io, list.slice(data, i, i + 1))
+    }
+}
+
+fn cat(a: Bytes, b: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(a) + list.len(b))
+    list.append(mut out, a)
+    list.append(mut out, b)
+    take out
+}
+
+fn cat3(a: Bytes, b: Bytes, c: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(a) + list.len(b) + list.len(c))
+    list.append(mut out, a)
+    list.append(mut out, b)
+    list.append(mut out, c)
+    take out
+}
+
+fn varint(n: u64) -> Bytes {
+    let mut out: Bytes = []
+    bytebuf.append_uleb(mut out, n)
+    take out
+}
+
+fn sized(data: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    bytebuf.append_uleb(mut out, list.len(data))
+    list.append(mut out, data)
+    take out
+}
+
+fn token(text: Bytes) -> Bytes {
+    sized(cat(text, b"\n"))
+}
+
+fn negotiate(mut io: PeerLink, dialer: bool, protocol: Bytes, payload: Bytes) waits {
+    let listing = token(token(protocol))
+    let head = if list.len(payload) < 5 {
+        list.len(payload)
+    } else {
+        5
+    }
+    let first = list.slice(payload, 0, head)
+    let rest = list.slice(payload, head, list.len(payload))
+    split(mut io, token(string.as_bytes(HEADER)))
+    expect(mut io, token(string.as_bytes(HEADER)))
+    if dialer {
+        split(mut io, token(b"ls"))
+        expect(mut io, listing)
+        for proposal in [b"/a", b"/b"] {
+            split(mut io, token(proposal))
+            expect(mut io, token(b"na"))
+        }
+        send_all(mut io, cat(token(protocol), first))
+        expect(mut io, token(protocol))
+    } else {
+        expect(mut io, token(b"ls"))
+        split(mut io, listing)
+        for proposal in [b"/a", b"/b"] {
+            expect(mut io, token(proposal))
+            split(mut io, token(b"na"))
+        }
+        expect(mut io, token(protocol))
+        send_all(mut io, cat(token(protocol), first))
+    }
+    split(mut io, rest)
+}
+
+fn field(number: u64, data: Bytes) -> Bytes {
+    cat(varint((number << 3) | 2), sized(data))
+}
+
+fn hex_decode(text: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    assert(std.hex.decode(mut out, text))
+    take out
+}
+
+fn key(raw: Bytes) -> Bytes {
+    cat(b"\x08\x01", field(2, raw))
+}
+
+fn public_raw() -> Bytes {
+    hex_decode(b"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+}
+
+fn other_raw() -> Bytes {
+    hex_decode(b"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+}
+
+fn frame_v(version: u8, kind: u8, flags: u16, stream: u32, value: u32) -> Bytes {
+    let mut out: Bytes = list.with_capacity(12)
+    list.push(mut out, version)
+    list.push(mut out, kind)
+    list.put_word_be(mut out, flags)
+    list.put_word_be(mut out, stream)
+    list.put_word_be(mut out, value)
+    take out
+}
+
+fn frame(kind: u8, flags: u16, stream: u32, value: u32) -> Bytes {
+    frame_v(0, kind, flags, stream, value)
+}
+
+fn data_frame(stream: u32, body: Bytes, flags: u16) -> Bytes {
+    cat(frame(DATA, flags, stream, int.narrow(list.len(body))), body)
+}
+
+fn ids(dialer: bool) -> (u32, u32) {
+    if dialer {
+        (1, 2)
+    } else {
+        (2, 1)
+    }
+}
+
+fn peer_multistream(mut io: PeerLink, dialer: bool) -> Bytes waits {
+    negotiate(mut io, dialer, string.as_bytes(MUX), frame(KEEPALIVE, SYN, 0, 0xFE12AB34))
+    expect(mut io, frame(KEEPALIVE, ACK, 0, 0xFE12AB34))
+    []
+}
+
+fn peer_ping(mut io: PeerLink, dialer: bool) -> Bytes waits {
+    if dialer {
+        let mut challenge: Bytes = list.with_capacity(32)
+        for i in 0u64 .. 32 {
+            list.push(mut challenge, int.narrow(i))
+        }
+        negotiate(mut io, true, string.as_bytes(PING), challenge)
+        expect(mut io, challenge)
+    } else {
+        negotiate(mut io, false, string.as_bytes(PING), b"")
+        let challenge = exact(mut io, 32)
+        assert(challenge == b"0123456789abcdef0123456789abcdef")
+        split(mut io, challenge)
+    }
+    []
+}
+
+fn peer_identify(mut io: PeerLink, dialer: bool) -> Bytes waits {
+    let protocols = cat(field(3, string.as_bytes(PING)), field(3, string.as_bytes(IDENTIFY)))
+    if dialer {
+        negotiate(mut io, true, string.as_bytes(IDENTIFY), b"")
+        let expected = cat3(field(1, key(public_raw())), protocols, field(6, b"synthetic/1"))
+        expect(mut io, sized(expected))
+        return []
+    }
+    let address = hex_decode(b"047f000001060fa1")
+    let mut agent: Bytes = clone(b"synthetic/")
+    list.fill(mut agent, 64, b'x')
+    let mut body: Bytes = []
+    list.append(mut body, field(2, address))
+    list.append(mut body, protocols)
+    list.append(mut body, field(4, address))
+    list.append(mut body, field(5, b"/ipfs/0.1.0"))
+    list.append(mut body, field(6, agent))
+    let mut unknown: Bytes = []
+    list.append(mut unknown, varint(16 << 3))
+    list.append(mut unknown, varint(300))
+    list.append(mut unknown, varint((17 << 3) | 1))
+    list.fill(mut unknown, 8, 0)
+    list.append(mut unknown, field(18, b"skip"))
+    list.append(mut unknown, varint((19 << 3) | 5))
+    list.fill(mut unknown, 4, 0)
+    let first = field(1, key(public_raw()))
+    negotiate(mut io, false, string.as_bytes(IDENTIFY), sized(cat3(first, unknown, body)))
+    sized(cat(first, body))
+}
+
+fn peer_wrong_peer(mut io: PeerLink, dialer: bool) -> Bytes waits {
+    negotiate(mut io, dialer, string.as_bytes(IDENTIFY), sized(field(1, key(other_raw()))))
+    []
+}
+
+fn peer_interleave(mut io: PeerLink, dialer: bool) -> Bytes waits {
+    let (a, remote) = ids(dialer)
+    let b = a + 2
+    expect(mut io, frame(UPDATE, SYN, remote, 0))
+    split(
+        mut io,
+        cat3(frame(UPDATE, SYN, a, 0), frame(UPDATE, SYN, b, 0), frame(UPDATE, ACK, remote, 0)),
+    )
+    expect(mut io, cat(frame(UPDATE, ACK, a, 0), frame(UPDATE, ACK, b, 0)))
+    let mut burst: Bytes = []
+    list.append(mut burst, data_frame(a, b"a", 0))
+    list.append(mut burst, data_frame(b, b"b", 0))
+    list.append(mut burst, data_frame(remote, b"z", 0))
+    list.append(mut burst, data_frame(a, b"c", FIN))
+    list.append(mut burst, data_frame(b, b"d", 0))
+    split(mut io, burst)
+    let last = data_frame(a, b"after", 0)
+    let end = data_frame(a, b"", FIN)
+    let other = data_frame(b, b"", FIN)
+    let got = exact(mut io, list.len(last) + list.len(end) + list.len(other))
+    assert(
+        got == cat3(last, end, other)
+            || got == cat3(last, other, end)
+            || got == cat3(other, last, end),
+    )
+    split(mut io, cat(data_frame(b, b"last", FIN), frame(UPDATE, RST, remote, 0)))
+    []
+}
+
+fn peer_window(mut io: PeerLink, dialer: bool) -> Bytes waits {
+    let (_, stream) = ids(dialer)
+    expect(mut io, frame(UPDATE, SYN, stream, 0))
+    split(mut io, frame(UPDATE, ACK, stream, 0))
+    for i in 0u64 .. 16 {
+        expect(mut io, data_frame(stream, std.list.filled(16384, int.narrow(65 + i)), 0))
+    }
+    split(mut io, frame(KEEPALIVE, SYN, 0, 0x01234567))
+    expect(mut io, frame(KEEPALIVE, ACK, 0, 0x01234567))
+    expect(mut io, frame(KEEPALIVE, SYN, 0, 123))
+    split(mut io, frame(KEEPALIVE, ACK, 0, 123))
+    split(mut io, frame(UPDATE, 0, stream, 3))
+    expect(mut io, data_frame(stream, b"nex", 0))
+    split(mut io, frame(DATA, 0, stream, WINDOW))
+    for i in 0u64 .. 64 {
+        send_all(mut io, std.list.filled(4096, int.narrow(97 + i / 4)))
+    }
+    expect(mut io, frame(UPDATE, 0, stream, 16384))
+    split(mut io, data_frame(stream, b"end", FIN))
+    []
+}
+
+fn peer_go_away(mut io: PeerLink, dialer: bool) -> Bytes waits {
+    let (local, live) = ids(dialer)
+    let pending = live + 2
+    expect(mut io, cat(frame(UPDATE, SYN, live, 0), frame(UPDATE, SYN, pending, 0)))
+    split(
+        mut io,
+        cat3(frame(UPDATE, ACK, live, 0), frame(AWAY, 0, 0, 0), data_frame(pending, b"x", ACK)),
+    )
+    split(mut io, frame(UPDATE, SYN, local, 0))
+    let mut want: Bytes = []
+    list.append(mut want, frame(UPDATE, RST, local, 0))
+    list.append(mut want, data_frame(live, b"drain", 0))
+    list.append(mut want, data_frame(live, b"", FIN))
+    list.append(mut want, frame(AWAY, 0, 0, 0))
+    expect(mut io, want)
+    []
+}
+
+fn peer_invalid(mut io: PeerLink, dialer: bool, name: String) -> Bytes waits {
+    let (local, remote) = ids(dialer)
+    let bad = if name == "overflow" {
+        expect(mut io, frame(UPDATE, SYN, remote, 0))
+        split(mut io, frame(UPDATE, ACK, remote, 0xFFFFFFFFu32 - WINDOW))
+        frame(UPDATE, 0, remote, 1)
+    } else if name == "version" {
+        frame_v(1, UPDATE, SYN, local, 0)
+    } else if name == "parity" {
+        frame(UPDATE, SYN, remote, 0)
+    } else {
+        assert(name == "credit")
+        frame(DATA, SYN, local, WINDOW + 1)
+    }
+    split(mut io, bad)
+    expect(mut io, frame(AWAY, 0, 0, 1))
+    []
+}
+
+fn peer_noise_size(mut io: PeerLink) -> Bytes waits {
+    let mut body: Bytes = list.with_capacity(65536)
+    for _ in 0u64 .. 256 {
+        for b in 0u64 .. 256 {
+            list.push(mut body, int.narrow(b))
+        }
+    }
+    split(mut io, b"\x00\x00")
+    send_all(mut io, body)
+    expect(mut io, cat(b"\xff\xff", list.slice(body, 0, 65535)))
+    []
+}
+
+fn run_endpoint_task(take job: EndpointJob) -> Bytes waits {
+    let EndpointJob(listener: take maybe_l, net: n, addr, name, client, until) = take job
+    let socket = match take maybe_l {
+        Some(take l) => {
+            let mut listener = take l
+            let (take conn, _) = result.unwrap(host.accept(mut listener, until))
+            take conn
+        },
+        None => result.unwrap(host.connect(n, addr, until)),
+    }
+    endpoint.run(take socket, name, client, until)
+}
+
+fn run_case(tasks: Tasks, n: Net, clock: Clock, name: String, dialer: bool) waits {
+    let until: Until = At(clock, host.mono_ns(clock) + 10000000000)
+    let (take bound_l, bound) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+    let (take child, take conn) = if dialer {
+        let ep = task.spawn(
+            tasks,
+            bytes 8388608,
+            EndpointJob(
+                listener: Some(take bound_l),
+                net: n,
+                addr: bound,
+                name: clone(name),
+                client: false,
+                until,
+            ),
+            run_endpoint_task,
+        )
+        let sock = result.unwrap(host.connect(n, bound, until))
+        (take ep, take sock)
+    } else {
+        let mut listener = take bound_l
+        let ep = task.spawn(
+            tasks,
+            bytes 8388608,
+            EndpointJob(
+                listener: None,
+                net: n,
+                addr: bound,
+                name: clone(name),
+                client: true,
+                until,
+            ),
+            run_endpoint_task,
+        )
+        let (take sock, peer_addr) = result.unwrap(host.accept(mut listener, until))
+        assert(peer_addr.ip == std.net.localhost(0).ip)
+        (take ep, take sock)
+    }
+    let ep_task = take child
+    let (take rh, take wh) = net.split(take conn)
+    let mut io = PeerLink(r: take rh, w: take wh, until)
+    let expected = if name == "multistream" {
+        peer_multistream(mut io, dialer)
+    } else if name == "ping" {
+        peer_ping(mut io, dialer)
+    } else if name == "identify" {
+        peer_identify(mut io, dialer)
+    } else if name == "wrong_peer" {
+        peer_wrong_peer(mut io, dialer)
+    } else if name == "interleave" {
+        peer_interleave(mut io, dialer)
+    } else if name == "window" {
+        peer_window(mut io, dialer)
+    } else if name == "go_away" {
+        peer_go_away(mut io, dialer)
+    } else if name == "noise_size" {
+        peer_noise_size(mut io)
+    } else {
+        peer_invalid(mut io, dialer, name)
+    }
+    let PeerLink(r: take peer_r, w: take peer_w, until: _) = take io
+    release_write(take peer_w)
+    let mut r = take peer_r
+    let mut tail: Bytes = list.with_capacity(1)
+    assert(result.unwrap(host.recv_bounded(mut r, mut tail, 1, until)) == 0)
+    let got = result.unwrap(task.join(take ep_task))
+    assert(got == expected)
+}
+
+@test
+fn multistream_loopback(tasks: Tasks, n: Net, clock: Clock) waits {
+    run_case(tasks, n, clock, "multistream", true)
+    run_case(tasks, n, clock, "multistream", false)
+}
+
+@test
+fn yamux_loopback(tasks: Tasks, n: Net, clock: Clock) waits {
+    for name in ["interleave", "window", "go_away"] {
+        run_case(tasks, n, clock, name, true)
+        run_case(tasks, n, clock, name, false)
+    }
+}
+
+@test
+fn ping_loopback(tasks: Tasks, n: Net, clock: Clock) waits {
+    run_case(tasks, n, clock, "ping", true)
+    run_case(tasks, n, clock, "ping", false)
+}
+
+@test
+fn identify_loopback(tasks: Tasks, n: Net, clock: Clock) waits {
+    run_case(tasks, n, clock, "identify", true)
+    run_case(tasks, n, clock, "identify", false)
+}
+
+@test
+fn negative_loopback(tasks: Tasks, n: Net, clock: Clock) waits {
+    run_case(tasks, n, clock, "wrong_peer", false)
+    for name in ["noise_size", "version", "parity", "overflow", "credit"] {
+        run_case(tasks, n, clock, name, true)
+        run_case(tasks, n, clock, name, false)
+    }
+}
