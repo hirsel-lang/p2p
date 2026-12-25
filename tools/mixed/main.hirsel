@@ -194,10 +194,12 @@ fn real(
     )
     let Ok(
         take server,
-    ) = task.spawn_unit(tasks, bytes PEER_BYTES, take theirs, carrier.socket) else {
+    ) = task.try_spawn_unit(tasks, bytes PEER_BYTES, take theirs, carrier.socket) else {
         return Error("no room for the server")
     }
-    let Ok(take client) = task.spawn_unit(tasks, bytes PEER_BYTES, take ours, carrier.socket) else {
+    let Ok(
+        take client,
+    ) = task.try_spawn_unit(tasks, bytes PEER_BYTES, take ours, carrier.socket) else {
         return Error("no room for the client")
     }
     let first = joined(take client)
@@ -239,7 +241,7 @@ fn alone(
         sample_ns: every(o),
         proc: Some(proc),
     )
-    let Ok(take t) = task.spawn_unit(tasks, bytes PEER_BYTES, take job, carrier.socket) else {
+    let Ok(take t) = task.try_spawn_unit(tasks, bytes PEER_BYTES, take job, carrier.socket) else {
         return Error("no room for the peer")
     }
     joined(take t)
