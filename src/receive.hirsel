@@ -187,8 +187,7 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
             return Error(Protocol)
         }
         c.left = n
-        c.receiving = 0
-        c.fin = false
+        c.receiving_idx = None
     }
     if syn {
         if (h.id % 2 == 1) == c.client || !claim(mut c, h.id) {
@@ -244,13 +243,13 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
         if c.streams[i].remote_fin {
             return Error(Protocol)
         }
-        let Some(window) = admit(c.streams[i].window, n) else {
-            return Error(Protocol)
-        }
-        c.streams[i].window = window
-        c.receiving = h.id
-        c.fin = fin
         if n > 0 {
+            let Some(window) = admit(c.streams[i].window, n) else {
+                return Error(Protocol)
+            }
+            c.streams[i].window = window
+            c.receiving_idx = Some(i)
+            c.fin = fin
             return Ok(())
         }
     }
@@ -303,7 +302,7 @@ pub fn step(mut c: Connection, data: Bytes, mut at: u64) -> Result[(), Error] {
     }
     if c.left > 0 && at < list.len(data) {
         let n = order.min(c.left, list.len(data) - at)
-        if let Ok(i) = find(c, c.receiving) {
+        if let Some(i) = c.receiving_idx {
             store(mut c.streams[i], list.slice(data, at, at + n))
             if c.streams[i].window.extra > 0 && c.streams[i].window.consumed > 0 {
                 std.bitset.set(mut c.credits, i)

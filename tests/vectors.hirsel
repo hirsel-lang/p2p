@@ -47,7 +47,15 @@ fn hashes_and_bases() {
 @test
 fn peer_examples() {
     let sha = result.unwrap(peer_id.parse("QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N"))
-    assert(peer_id.parse("bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe") == Ok(sha))
+    let mut cid: Bytes = [1, 114]
+    list.append(mut cid, sha)
+    for alias in [
+        "bafzbeie5745rpv2m6tjyuugywy4d5ewrqgqqhfnf445he3omzpjbx5xqxe",
+        multiformats.multibase(cid),
+    ] {
+        assert(peer_id.parse(alias) == Ok(clone(sha)))
+        assert(multiformats.parse_addr("/p2p/\(alias)") == Error(Invalid))
+    }
     let text = "12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA"
     let id = result.unwrap(peer_id.parse(text))
     assert(peer_id.verify(id, list.slice(id, 2, 38)))
@@ -68,6 +76,8 @@ fn addresses() {
     ) in [
         ("/ip4/192.0.2.42/tcp/443", "04c000022a0601bb"),
         ("/ip6/2001:db8::1/udp/443/quic-v1", "2920010db8000000000000000000000001910201bbcd03"),
+        ("/ip6/::ffff:192.0.2.1", "2900000000000000000000ffffc0000201"),
+        ("/ip6/::fffe:c000:201", "2900000000000000000000fffec0000201"),
         ("/dns4/a.io/tcp/80/ws", "3604612e696f060050dd03"),
         ("/dns6/b.io/udp/0", "3704622e696f91020000"),
     ] {
@@ -78,6 +88,7 @@ fn addresses() {
         "",
         "/",
         "/ip6/0:0:0:0:0:0:0:1",
+        "/ip6/::ffff:c000:201",
         "/ip4/127.1",
         "/tcp/1/",
         "/udp/65536",
@@ -91,6 +102,22 @@ fn addresses() {
     }
     for bad in ["84007f000001", "3602ff", "0401", "ff01", "a5030100", "36032e612e"] {
         assert(result.is_err(multiformats.format_addr(hex(bad))))
+    }
+}
+
+@test
+fn address_component_boundaries() {
+    for width in 1u64 .. 64 {
+        let mut label = string.new()
+        string.push_repeat(mut label, "a", width)
+        let text = "/dns4/\(label)/tcp/65535/ws"
+        let mut wire: Bytes = [54, int.narrow(width)]
+        list.append(mut wire, string.as_bytes(label))
+        list.append(mut wire, [6, 255, 255, 221, 3])
+        assert(multiformats.parse_addr(text) == Ok(clone(wire)))
+        assert(multiformats.format_addr(wire) == Ok(text))
+        assert(multiformats.parse_addr("/dns4/\(label)//ws") == Error(Invalid))
+        assert(multiformats.parse_addr("/dns4/\(label)é/ws") == Error(Invalid))
     }
 }
 

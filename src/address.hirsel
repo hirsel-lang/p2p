@@ -1,17 +1,16 @@
-fn component(text: String, mut at: u64) -> Result[View[String], Error] in text {
-    let b = string.as_bytes(text)
-    if at >= list.len(b) || b[at] != b'/' {
-        return Error(Invalid)
-    }
-    at += 1
-    let start = at
-    while at < list.len(b) && b[at] != b'/' {
+fn component_end(b: Bytes, start: u64) -> u64 {
+    let end = order.min(list.len(b), start + 16)
+    let mut at = start
+    while at < end {
+        if b[at] == b'/' {
+            return at
+        }
         at += 1
     }
-    if at == start {
-        return Error(Invalid)
+    if at == list.len(b) {
+        return at
     }
-    Ok(string.slice(text, start, at))
+    option.unwrap_or(list.find_byte(b, at, list.len(b), b'/'), list.len(b))
 }
 
 fn dns(data: Bytes) -> Result[(), Error] {
@@ -52,31 +51,56 @@ fn port(data: Bytes) -> Result[u16, Error] {
 }
 
 pub fn parse_addr(text: String) -> Result[Bytes, Error] {
-    if string.is_empty(text) || string.byte_len(text) > 32768 {
+    if string.byte_len(text) < 3
+        || string.byte_len(text) > 32768
+        || string.as_bytes(text)[0] != b'/' {
         return Error(Invalid)
     }
+    parse_components(text)
+}
+
+fn parse_components(text: String) -> Result[Bytes, Error] {
     let mut at = 0u64
     let mut out: Bytes = []
     while at < string.byte_len(text) {
-        let name = component(text, mut at)?
+        let start = at
+        at = component_end(string.as_bytes(text), start + 1)
+        if at == start + 1 {
+            return Error(Invalid)
+        }
+        let name = string.slice(text, start, at)
         let code: u64 = match name {
-            "ip4" => 4,
-            "ip6" => 41,
-            "dns4" => 54,
-            "dns6" => 55,
-            "tcp" => 6,
-            "udp" => 273,
-            "quic-v1" => 461,
-            "ws" => 477,
-            "p2p" => 421,
-            "p2p-circuit" => 290,
+            "/ip4" => 4,
+            "/ip6" => 41,
+            "/dns4" => 54,
+            "/dns6" => 55,
+            "/tcp" => 6,
+            "/udp" => 273,
+            "/ws" => {
+                bytebuf.append_uleb(mut out, 477)
+                continue
+            },
+            "/quic-v1" => {
+                bytebuf.append_uleb(mut out, 461)
+                continue
+            },
+            "/p2p" => 421,
+            "/p2p-circuit" => {
+                bytebuf.append_uleb(mut out, 290)
+                continue
+            },
             _ => return Error(Invalid),
         }
         bytebuf.append_uleb(mut out, code)
-        if code == 461 || code == 477 || code == 290 {
-            continue
+        if at == string.byte_len(text) {
+            return Error(Invalid)
         }
-        let value = component(text, mut at)?
+        let value_start = at + 1
+        at = component_end(string.as_bytes(text), value_start)
+        if at == value_start {
+            return Error(Invalid)
+        }
+        let value = string.slice(text, value_start, at)
         let data = string.as_bytes(value)
         match code {
             4 | 41 => {
@@ -89,12 +113,12 @@ pub fn parse_addr(text: String) -> Result[Bytes, Error] {
                     }
                     list.put_word_be(mut out, v)
                 } else {
-                    let mut canonical = string.new()
-                    std.net.push_ip(mut canonical, ip)
-                    if canonical != value {
+                    let Some((hi, lo)) = std.net.v6_bits(ip) else {
                         return Error(Invalid)
                     }
-                    let Some((hi, lo)) = std.net.v6_bits(ip) else {
+                    if hi == 0
+                        && lo >> 32 == 0xffff
+                        && list.find_byte(data, 0, list.len(data), b'.') == None {
                         return Error(Invalid)
                     }
                     list.put_word_be(mut out, hi)
@@ -103,10 +127,10 @@ pub fn parse_addr(text: String) -> Result[Bytes, Error] {
             },
             6 | 273 => list.put_word_be(mut out, port(data)?),
             421 => {
-                let id = peer_id.parse(value) ?=> |_| Invalid
-                if base58btc(id) != value {
+                if data[0] == b'b' || data[0] == b'z' {
                     return Error(Invalid)
                 }
+                let id = peer_id.parse(value) ?=> |_| Invalid
                 bytebuf.append_uleb(mut out, list.len(id))
                 list.append(mut out, id)
             },
@@ -164,7 +188,7 @@ pub fn format_addr(data: Bytes) -> Result[String, Error] {
             ),
             6 | 273 => {
                 let v: u16 = list.word_be(raw, 0)
-                string.push(mut out, "\(v)")
+                string.push_uint(mut out, int.widen(v), 10, 0, '0')
             },
             421 => string.push(mut out, peer_id.display(raw) ?=> |_| Invalid),
             _ => {

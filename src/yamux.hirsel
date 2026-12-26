@@ -103,7 +103,7 @@ pub opaque type Connection {
     credited: u64,
     control: Deque[Header],
     header: Bytes,
-    receiving: u32,
+    receiving_idx: Option[u64],
     left: u64,
     fin: bool,
     sent_away: bool,
@@ -220,7 +220,7 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         credited: 0,
         control: deque.new(),
         header: list.with_capacity(12),
-        receiving: 0,
+        receiving_idx: None,
         left: 0,
         fin: false,
         sent_away: false,
@@ -425,6 +425,11 @@ fn remove(mut c: Connection, i: u64) {
         c.calm = 0
     }
     let last = active(c) - 1
+    if c.receiving_idx == Some(i) {
+        c.receiving_idx = None
+    } else if c.receiving_idx == Some(last) {
+        c.receiving_idx = Some(i)
+    }
     move_ready(mut c.writes, i, last)
     move_ready(mut c.credits, i, last)
     if i != last {

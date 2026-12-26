@@ -313,6 +313,24 @@ fn stalled_reader() {
 }
 
 @test
+fn receiving_stream_moves_during_frame() {
+    for cut in 12u64 .. 16 {
+        let mut a = connection(true)
+        let mut b = connection(false)
+        let first = pair(mut a, mut b)
+        let last = pair(mut a, mut b)
+        assert(last == 3)
+        let frame = hex("00000004000000030000000464617461")
+        result.unwrap(yamux.feed(mut b, list.slice(frame, 0, cut)))
+        result.unwrap(yamux.reset(mut b, first, 0))
+        let _ = result.unwrap(yamux.open_stream(mut b))
+        one_byte(mut b, list.slice(frame, cut, list.len(frame)))
+        assert(yamux.recv(mut b, last, 4) == Ok(b"data"))
+        assert(yamux.recv(mut b, last, 1) == Ok([]))
+    }
+}
+
+@test
 fn reset_during_frame() {
     let mut a = connection(true)
     let mut b = connection(false)
