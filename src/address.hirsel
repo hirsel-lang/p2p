@@ -104,8 +104,7 @@ pub fn parse_addr(text: String) -> Result[Bytes, Error] {
             6 | 273 => list.put_word_be(mut out, port(data)?),
             421 => {
                 let id = peer_id.parse(value) ?=> |_| Invalid
-                let shown = peer_id.display(id) ?=> |_| Invalid
-                if shown != value {
+                if base58btc(id) != value {
                     return Error(Invalid)
                 }
                 bytebuf.append_uleb(mut out, list.len(id))

@@ -24,7 +24,7 @@ pub fn encode(key: PublicKey) -> Result[Bytes, Error] {
     Ok(take out)
 }
 
-pub fn decode(data: Bytes) -> Result[PublicKey, Error] {
+fn key_data(data: Bytes) -> Result[View[Bytes], Error] in data {
     if list.len(data) < 4 || data[0] != 8 || data[2] != 18 {
         return Error(BadKey)
     }
@@ -34,6 +34,11 @@ pub fn decode(data: Bytes) -> Result[PublicKey, Error] {
     if n != list.len(raw) || !allowed(data[1], raw) {
         return Error(BadKey)
     }
+    Ok(raw)
+}
+
+pub fn decode(data: Bytes) -> Result[PublicKey, Error] {
+    let raw = key_data(data)?
     Ok(PublicKey(kind: data[1], data: clone(raw)))
 }
 
@@ -53,13 +58,21 @@ pub fn derive(key: PublicKey) -> Result[Bytes, Error] {
 }
 
 pub fn verify(expected: Bytes, encoded: Bytes) -> bool {
-    let Ok(key) = decode(encoded) else {
+    if result.is_err(key_data(encoded)) {
         return false
     }
-    let Ok(id) = derive(key) else {
+    let n = list.len(encoded)
+    if n <= 42 {
+        return list.len(expected) == n + 2
+            && expected[0] == 0
+            && expected[1] == int.narrow(n)
+            && list.slice(expected, 2, n + 2) == encoded
+    }
+    if list.len(expected) != 34 || expected[0] != 18 || expected[1] != 32 {
         return false
     }
-    id == expected
+    let hash = std.sha256.hash(encoded)
+    list.slice(expected, 2, 34) == bytebuf.view_inline(hash, 0, 32)
 }
 
 pub fn validate(id: Bytes) -> Result[(), Error] {

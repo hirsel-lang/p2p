@@ -99,11 +99,13 @@ fn read_listing(raw: Bytes) -> Result[List[String], wire.Error] {
         if n < 3 || n > 1024 || at > end || n > end - at || raw[at + n - 1] != 10 {
             return Error(Malformed)
         }
-        let p = wire.text(list.slice(raw, at, at + n - 1))?
+        let Some(p) = string.view_utf8(list.slice(raw, at, at + n - 1)) else {
+            return Error(Malformed)
+        }
         if !valid(p) || p == HEADER {
             return Error(Malformed)
         }
-        list.push(mut protocols, take p)
+        list.push(mut protocols, clone(p))
         at += n
     }
     Ok(take protocols)

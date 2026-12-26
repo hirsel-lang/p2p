@@ -99,6 +99,7 @@ pub fn feed(mut r: Reader, data: Bytes, mut at: u64) -> Result[Option[Bytes], Er
             r.needed = n
         }
         list.clear(mut r.data)
+        list.reserve(mut r.data, r.needed)
         if r.needed == 0 {
             if r.format == Identify {
                 return Ok(Some([]))
