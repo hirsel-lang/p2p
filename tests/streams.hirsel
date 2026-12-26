@@ -657,3 +657,102 @@ fn skipped_ids_are_forgotten_oldest_first() {
         }
     }
 }
+
+fn frame(kind: u8, flags: u8, id: u32, value: u32) -> Bytes {
+    let mut out: Bytes = [0, kind, 0, flags]
+    list.put_word_be(mut out, id)
+    list.put_word_be(mut out, value)
+    take out
+}
+
+fn read_quantum(mut c: yamux.Connection, id: u32, block: Bytes) {
+    result.unwrap(yamux.feed(mut c, frame(0, 0, id, 16384)))
+    result.unwrap(yamux.feed(mut c, block))
+    assert(yamux.recv(mut c, id, 16384) == Ok(clone(block)))
+}
+
+@test
+fn full_table_preserves_wire_order_across_resets() {
+    let mut c = result.unwrap(yamux.new(true, result.unwrap(yamux.reservation(256)), 256))
+    for k in 0u32 .. 256 {
+        assert(yamux.open_stream(mut c) == Ok(2 * k + 1))
+    }
+    for k in 0u32 .. 384 {
+        let id = 2 * k + 1
+        assert(yamux.poll_output(mut c) == Some(syn(id)))
+        result.unwrap(yamux.feed(mut c, frame(1, 8, id, 7)))
+        if k < 128 {
+            result.unwrap(yamux.release(mut c, id))
+            assert(yamux.open_stream(mut c) == Ok(id + 512))
+        }
+    }
+
+    let mut rows: List[u32] = []
+    for k in 0u32 .. 256 {
+        let id = 2 * (k * 73 % 256 + 1)
+        result.unwrap(yamux.feed(mut c, syn(id)))
+        list.push(mut rows, id)
+    }
+    let cancelled = rows[17]
+    result.unwrap(yamux.feed(mut c, frame(1, 8, cancelled, 7)))
+    rows[17] = rows[255]
+    rows[255] = 514
+    result.unwrap(yamux.feed(mut c, syn(514)))
+    assert(yamux.active(c) == 512)
+    let mut accepted: List[u32] = []
+    for k in 1u32 .. 258 {
+        let id = 2 * k
+        if id != cancelled {
+            assert(yamux.accept_stream(mut c) == Ok(id))
+            list.push(mut accepted, id)
+        }
+        if list.len(accepted) == 64 {
+            assert(yamux.accept_stream(mut c) == Error(Blocked))
+            for ack in accepted {
+                assert(yamux.poll_output(mut c) == Some(frame(1, 2, ack, 0)))
+            }
+            list.clear(mut accepted)
+        }
+    }
+    assert(yamux.accept_stream(mut c) == Error(Blocked))
+
+    let block: Bytes = list.filled(16384, 37u8)
+    read_quantum(mut c, rows[65], block)
+    assert(yamux.send(mut c, rows[121], b"x") == Ok(1))
+    assert(yamux.poll_output(mut c) == Some(frame(1, 0, rows[65], 16384)))
+    let mut first = frame(0, 0, rows[121], 1)
+    list.push(mut first, 120)
+    assert(yamux.poll_output(mut c) == Some(take first))
+
+    for k in 0u64 .. 256 {
+        let id = rows[255 - k]
+        read_quantum(mut c, id, block)
+        assert(yamux.send(mut c, id, b"end") == Ok(3))
+        result.unwrap(yamux.close(mut c, id))
+    }
+    result.unwrap(yamux.release(mut c, 257))
+    let moved = option.unwrap(list.pop(mut rows))
+    let removed = rows[42]
+    result.unwrap(yamux.reset(mut c, removed, 9))
+    let last = option.unwrap(list.pop(mut rows))
+    rows[42] = last
+    result.unwrap(yamux.feed(mut c, frame(1, 8, rows[22], 8)))
+    assert(yamux.poll_output(mut c) == Some(frame(1, 8, removed, 9)))
+    list.insert(mut rows, 0, moved)
+    for k in 0u64 .. 255 {
+        let at = (67 + k) % 255
+        if at != 23 {
+            assert(yamux.poll_output(mut c) == Some(frame(1, 0, rows[at], 16384)))
+        }
+    }
+    for k in 0u64 .. 255 {
+        let at = (123 + k) % 255
+        if at != 23 {
+            let mut data = frame(0, 0, rows[at], 3)
+            list.append(mut data, b"end")
+            assert(yamux.poll_output(mut c) == Some(take data))
+            assert(yamux.poll_output(mut c) == Some(frame(0, 4, rows[at], 0)))
+        }
+    }
+    assert(yamux.poll_output(mut c) == None)
+}

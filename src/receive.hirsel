@@ -126,6 +126,9 @@ pub fn recv(mut c: Connection, id: u32, max_bytes: u64) -> Result[Bytes, Error] 
     let before = occupied(c.streams[i])
     c.streams[i].window = window
     let out = unload(mut c.streams[i], n)
+    if window.consumed >= QUANTUM || window.extra > 0 {
+        std.bitset.set(mut c.credits, i)
+    }
     noted(mut c, i, n)
     if n > 0 && over(c.streams[i]) {
         c.taken = c.taken - before + occupied(c.streams[i])
@@ -302,6 +305,9 @@ pub fn step(mut c: Connection, data: Bytes, mut at: u64) -> Result[(), Error] {
         let n = order.min(c.left, list.len(data) - at)
         if let Ok(i) = find(c, c.receiving) {
             store(mut c.streams[i], list.slice(data, at, at + n))
+            if c.streams[i].window.extra > 0 && c.streams[i].window.consumed > 0 {
+                std.bitset.set(mut c.credits, i)
+            }
             if c.left == n && c.fin {
                 complete(mut c, i)
             }

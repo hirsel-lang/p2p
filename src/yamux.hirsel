@@ -5,7 +5,7 @@ const CONTROLS: u64 = 64
 /// Ranges of skipped peer IDs that can still open.
 const SKIPS: u64 = 256
 
-/// Local streams that can wait to be opened on the wire.
+/// Maximum unsent local opens or pending peer opens.
 const LINE: u64 = 256
 
 /// The smallest block that bodies share while the reader is behind.
@@ -75,6 +75,12 @@ type Gap {
     last: u32,
 }
 
+type Opens {
+    ids: List[u32],
+    head: u64,
+    len: u64,
+}
+
 pub opaque type Connection {
     client: bool,
     slots: u64,
@@ -82,15 +88,17 @@ pub opaque type Connection {
     streams: List[Stream],
     stream_index: Map[u32, u64],
     taken: u64,
-    pending_in: u64,
+    incoming: Opens,
     pending_out: u64,
     /// Local streams whose SYN is not sent, oldest first. The first `placed` are in `streams`. They
     /// stay out of `control`, where they would crowd out the replies a peer is owed.
-    line: List[u32],
+    line: Opens,
     placed: u64,
     local_next: u64,
     remote_last: u32,
     skipped: List[Gap],
+    writes: std.bitset.BitSet,
+    credits: std.bitset.BitSet,
     turn: u64,
     credited: u64,
     control: Deque[Header],
@@ -128,7 +136,8 @@ fn storage(n: u64) -> u64 {
 fn fixed(count: u64) -> u64 {
     option.unwrap(charge.seq(bytes[Option[Header]], CONTROLS))
         + option.unwrap(charge.seq(bytes[Gap], SKIPS + 1))
-        + option.unwrap(charge.seq(bytes[u32], LINE))
+        + 2 * option.unwrap(charge.seq(bytes[u32], LINE))
+        + 2 * option.unwrap(charge.seq(bytes[u64], order.max(4, (2 * count + 63) / 64)))
         + storage(HEADER)
         + storage(HEADER + QUANTUM)
         + growing(count)
@@ -194,9 +203,9 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         streams: [],
         stream_index: map.new(),
         taken: 0,
-        pending_in: 0,
+        incoming: Opens(ids: [], head: 0, len: 0),
         pending_out: 0,
-        line: [],
+        line: Opens(ids: [], head: 0, len: 0),
         placed: 0,
         local_next: if client {
             1
@@ -205,6 +214,8 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         },
         remote_last: 0,
         skipped: [],
+        writes: std.bitset.new(2 * slots),
+        credits: std.bitset.new(2 * slots),
         turn: 0,
         credited: 0,
         control: deque.new(),
@@ -287,7 +298,7 @@ pub fn draining(c: Connection) -> bool {
 
 pub fn pending(c: Connection, inbound: bool) -> u64 {
     if inbound {
-        c.pending_in
+        c.incoming.len
     } else {
         c.pending_out
     }
@@ -297,7 +308,13 @@ fn clear_pending(mut c: Connection, i: u64) {
     if c.streams[i].pending {
         c.streams[i].pending = false
         if c.streams[i].inbound {
-            c.pending_in -= 1
+            let id = c.streams[i].id
+            let k = if queued_id(c.incoming, 0) == id {
+                0
+            } else {
+                position(c.incoming, id)
+            }
+            let _ = remove_open(mut c.incoming, k)
         } else {
             c.pending_out -= 1
         }
@@ -363,7 +380,7 @@ fn add(mut c: Connection, id: u32, inbound: bool) {
     map.insert(mut c.stream_index, id, index)
     c.taken += PLACE
     if inbound {
-        c.pending_in += 1
+        queue_incoming(mut c.incoming, id)
     } else {
         c.pending_out += 1
     }
@@ -408,6 +425,8 @@ fn remove(mut c: Connection, i: u64) {
         c.calm = 0
     }
     let last = active(c) - 1
+    move_ready(mut c.writes, i, last)
+    move_ready(mut c.credits, i, last)
     if i != last {
         list.swap(mut c.streams, i, last)
         map.insert(mut c.stream_index, c.streams[i].id, i)
@@ -429,15 +448,81 @@ fn abandoned(c: Connection, i: u64) -> bool {
     c.received_away && c.streams[i].pending && !c.streams[i].inbound
 }
 
+fn move_ready(mut bits: std.bitset.BitSet, i: u64, last: u64) {
+    std.bitset.clear(mut bits, i)
+    if std.bitset.get(bits, last) {
+        std.bitset.set(mut bits, i)
+        std.bitset.clear(mut bits, last)
+    }
+}
+
+fn next_ready(mut bits: std.bitset.BitSet, start: u64) -> Option[u64] {
+    let mut next = std.bitset.next_set(bits, start)
+    if next == None && start > 0 {
+        next = std.bitset.next_set(bits, 0)
+    }
+    if let Some(i) = next {
+        std.bitset.clear(mut bits, i)
+    }
+    next
+}
+
+fn queued_id(q: Opens, i: u64) -> u32 {
+    q.ids[(q.head + i) % LINE]
+}
+
+fn push_open(mut q: Opens, id: u32) {
+    let at = (q.head + q.len) % LINE
+    if at == list.len(q.ids) {
+        list.push(mut q.ids, id)
+    } else {
+        q.ids[at] = id
+    }
+    q.len += 1
+}
+
+fn queue_incoming(mut q: Opens, id: u32) {
+    let mut i = q.len
+    push_open(mut q, id)
+    while i > 0 && queued_id(q, i - 1) > id {
+        list.swap(mut q.ids, (q.head + i - 1) % LINE, (q.head + i) % LINE)
+        i -= 1
+    }
+}
+
+fn remove_open(mut q: Opens, i: u64) -> u32 {
+    let id = queued_id(q, i)
+    q.len -= 1
+    if q.len == 0 {
+        q.head = 0
+    } else if i == 0 {
+        q.head = (q.head + 1) % LINE
+    } else {
+        for k in i .. q.len {
+            let next = queued_id(q, k + 1)
+            q.ids[(q.head + k) % LINE] = next
+        }
+    }
+    id
+}
+
+fn position(ids: Opens, id: u32) -> u64 {
+    let mut lo = 0u64
+    let mut hi = ids.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if queued_id(ids, mid) < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
 fn place_in_line(c: Connection, id: u32) -> Option[u64] {
-    let i = std.list.partition_point(
-        c.line,
-        id,
-        fn(x: u32, key: u32) -> bool noalloc {
-            x < key
-        },
-    )
-    if i < list.len(c.line) && c.line[i] == id {
+    let i = position(c.line, id)
+    if i < c.line.len && queued_id(c.line, i) == id {
         Some(i)
     } else {
         None
@@ -446,16 +531,16 @@ fn place_in_line(c: Connection, id: u32) -> Option[u64] {
 
 /// Gives free places to waiting streams, before a peer's next SYN can take them.
 fn seat(mut c: Connection) {
-    while c.placed < list.len(c.line)
-        && !draining(c)
-        && !full(c)
-        && pending(c, false) < c.pending_max {
-        add(mut c, c.line[c.placed], false)
+    while c.placed < c.line.len && !draining(c) && !full(c) && pending(c, false) < c.pending_max {
+        add(mut c, queued_id(c.line, c.placed), false)
         c.placed += 1
     }
 }
 
 fn waiting(c: Connection, id: u32) -> bool {
+    if c.placed == c.line.len {
+        return false
+    }
     match place_in_line(c, id) {
         Some(i) => i >= c.placed,
         None => false,
@@ -508,12 +593,12 @@ pub fn open_stream(mut c: Connection) -> Result[u32, Error] {
     if c.local_next > 0xffffffff {
         return Error(Limit)
     }
-    if list.len(c.line) == LINE {
+    if c.line.len == LINE {
         return Error(Blocked)
     }
     let id: u32 = int.narrow(c.local_next)
     c.local_next += 2
-    list.push(mut c.line, id)
+    push_open(mut c.line, id)
     seat(mut c)
     Ok(id)
 }
@@ -522,15 +607,10 @@ pub fn accept_stream(mut c: Connection) -> Result[u32, Error] {
     if c.dead {
         return Error(Closed)
     }
-    let mut next = 0u32
-    for s in c.streams {
-        if s.inbound && s.pending && (next == 0 || next > s.id) {
-            next = s.id
-        }
-    }
-    if next == 0 {
+    if c.incoming.len == 0 {
         return Error(Blocked)
     }
+    let next = queued_id(c.incoming, 0)
     let i = find(c, next)?
     enqueue(mut c, 1, ACK, next, 0)?
     clear_pending(mut c, i)
@@ -575,18 +655,20 @@ pub fn send(mut c: Connection, id: u32, data: Bytes) -> Result[u64, Error] {
     }
     write(mut c.streams[i], list.slice(data, 0, n))
     c.streams[i].available = available
+    std.bitset.set(mut c.writes, i)
     Ok(n)
 }
 
 pub fn close(mut c: Connection, id: u32) -> Result[(), Error] {
     let i = ready(c, id)?
     c.streams[i].closing = true
+    std.bitset.set(mut c.writes, i)
     Ok(())
 }
 
 pub fn reset(mut c: Connection, id: u32, code: u32) -> Result[(), Error] {
     if let Some(k) = place_in_line(c, id) {
-        let _ = list.remove(mut c.line, k)
+        let _ = remove_open(mut c.line, k)
         if k < c.placed {
             c.placed -= 1
             remove(mut c, find(c, id)?)
@@ -676,7 +758,7 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
     }
     if opening && last {
         c.placed -= 1
-        return Some(packet(1, SYN, list.remove(mut c.line, 0), 0))
+        return Some(packet(1, SYN, remove_open(mut c.line, 0), 0))
     }
     if let Some(h) = deque.pop_front(mut c.control) {
         return Some(packet(h.kind, h.flags, h.id, h.value))
@@ -684,9 +766,7 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
     if let Some(take out) = probe(mut c) {
         return Some(take out)
     }
-    let count = active(c)
-    for k in 0u64 .. count {
-        let i = (c.credited + k) % count
+    while let Some(i) = next_ready(mut c.credits, c.credited) {
         if abandoned(c, i) || c.streams[i].remote_fin || c.streams[i].reset != None {
             continue
         }
@@ -697,8 +777,7 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
             return Some(packet(1, 0, c.streams[i].id, int.narrow(delta)))
         }
     }
-    for k in 0u64 .. count {
-        let i = (c.turn + k) % count
+    while let Some(i) = next_ready(mut c.writes, c.turn) {
         let n = queued(c.streams[i])
         // Go peers act on a FIN before they store its frame's body, so a waiting reader would miss
         // the body. The FIN goes in a frame of its own.
@@ -725,6 +804,7 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
         }
         // A FIN left for the next round would hold back the end of every stream in a large batch.
         c.turn = if c.streams[i].closing && !fin {
+            std.bitset.set(mut c.writes, i)
             i
         } else {
             i + 1

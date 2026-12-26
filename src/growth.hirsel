@@ -143,6 +143,9 @@ fn ended(mut c: Connection) {
         if c.streams[i].remote_fin || c.streams[i].reset != None {
             continue
         }
+        if window.extra > 0 && window.consumed > 0 {
+            std.bitset.set(mut c.credits, i)
+        }
         if !clear {
             let needed = int.saturating_sub(turned * usual / c.rtt, WINDOW)
             c.streams[i].keep = std.order.min(share, needed)
@@ -164,6 +167,7 @@ fn ended(mut c: Connection) {
             continue
         }
         c.streams[i].window = window
+        std.bitset.set(mut c.credits, i)
         c.streams[i].keep = window.extra
         c.spare = spare
         c.longest = std.order.max(c.longest, window.extra)
