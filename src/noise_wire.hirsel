@@ -7,7 +7,7 @@ pub fn frame(body: Bytes) -> Result[Bytes, wire.Error] {
     if list.len(body) > 65535 {
         return Error(TooLarge)
     }
-    let mut out: Bytes = []
+    let mut out: Bytes = list.with_capacity(list.len(body) + 2)
     list.put_word_be(mut out, (int.narrow(list.len(body)) : u16))
     list.append(mut out, body)
     Ok(take out)
@@ -21,30 +21,57 @@ pub type Payload {
 }
 
 fn check(key: Bytes, sig: Bytes) -> Result[(), wire.Error] {
-    let identity = peer_id.decode(key) ?=> |_| Malformed
-    if list.is_empty(sig) || (identity.kind == 1 && list.len(sig) != 64) {
+    let kind = peer_id.key_kind(key) ?=> |_| Malformed
+    if list.is_empty(sig) || (kind == 1 && list.len(sig) != 64) {
         return Error(Malformed)
     }
     Ok(())
 }
 
+fn field_size(n: u64) -> u64 {
+    1 + proto.wire.varint_len(n) + n
+}
+
 pub fn encode(p: Payload) -> Result[Bytes, wire.Error] {
     check(p.identity_key, p.identity_sig)?
-    let mut out: Bytes = []
-    wire.put(mut out, 1, p.identity_key, 65535)?
-    wire.put(mut out, 2, p.identity_sig, 65535)?
-    let mut ext: Bytes = []
+    let mut size = field_size(list.len(p.identity_key)) + field_size(list.len(p.identity_sig))
+    if size > 65535 {
+        return Error(TooLarge)
+    }
+    let mut ext = 0u64
     for hash in p.cert_hashes {
-        wire.put(mut ext, 1, hash, 65535)?
+        ext += field_size(list.len(hash))
+        if ext > 65535 {
+            return Error(TooLarge)
+        }
     }
     for mux in p.stream_muxers {
         if !multistream.valid(mux) {
             return Error(Malformed)
         }
-        wire.put(mut ext, 2, string.as_bytes(mux), 65535)?
+        ext += field_size(string.byte_len(mux))
+        if ext > 65535 {
+            return Error(TooLarge)
+        }
     }
-    if !list.is_empty(ext) {
-        wire.put(mut out, 4, ext, 65535)?
+    if ext != 0 {
+        size += field_size(ext)
+        if size > 65535 {
+            return Error(TooLarge)
+        }
+    }
+    let mut out: Bytes = list.with_capacity(size)
+    wire.put(mut out, 1, p.identity_key, 65535)?
+    wire.put(mut out, 2, p.identity_sig, 65535)?
+    if ext != 0 {
+        proto.wire.put_tag(mut out, 4, Len)
+        bytebuf.append_uleb(mut out, ext)
+        for hash in p.cert_hashes {
+            wire.put(mut out, 1, hash, 65535)?
+        }
+        for mux in p.stream_muxers {
+            wire.put(mut out, 2, string.as_bytes(mux), 65535)?
+        }
     }
     Ok(take out)
 }
@@ -144,33 +171,30 @@ pub type Token: key =
     | Complete
 
 pub opaque type Transcript {
-    h: Bytes,
+    h: Inline[u8, 32],
     next: Token,
 }
 
-fn mix(mut t: Transcript, value: Bytes) {
+fn mix(previous: Bytes, value: Bytes) -> Inline[u8, 32] noalloc {
     let mut hash = std.sha256.start()
-    std.sha256.add(mut hash, t.h, 0, list.len(t.h))
+    std.sha256.add(mut hash, previous, 0, list.len(previous))
     std.sha256.add(mut hash, value, 0, list.len(value))
-    let digest = std.sha256.finish(hash)
-    t.h = clone(bytebuf.view_inline(digest, 0, 32))
+    std.sha256.finish(hash)
 }
 
-pub fn transcript(prologue: Bytes) -> Transcript {
-    let mut t = Transcript(h: clone(string.as_bytes(NAME)), next: FirstEphemeral)
-    mix(mut t, prologue)
-    take t
+pub fn transcript(prologue: Bytes) -> Transcript noalloc {
+    Transcript(h: mix(string.as_bytes(NAME), prologue), next: FirstEphemeral)
 }
 
 pub fn hash(t: Transcript) -> Bytes {
-    clone(t.h)
+    clone(bytebuf.view_inline(t.h, 0, 32))
 }
 
 pub fn next(t: Transcript) -> Token {
     t.next
 }
 
-pub fn absorb(mut t: Transcript, token: Token, value: Bytes) -> Result[(), wire.Error] {
+pub fn absorb(mut t: Transcript, token: Token, value: Bytes) -> Result[(), wire.Error] noalloc {
     if token != t.next {
         return Error(Malformed)
     }
@@ -188,7 +212,7 @@ pub fn absorb(mut t: Transcript, token: Token, value: Bytes) -> Result[(), wire.
     if n < lo || n > hi {
         return Error(Malformed)
     }
-    mix(mut t, value)
+    t.h = mix(bytebuf.view_inline(t.h, 0, 32), value)
     t.next = following
     Ok(())
 }
@@ -196,7 +220,7 @@ pub fn absorb(mut t: Transcript, token: Token, value: Bytes) -> Result[(), wire.
 /// Absorb one complete libp2p XX wire body, excluding the length prefix.
 /// Validate the entire layout before advancing the public transcript.
 /// Encrypted fields remain opaque. This does not authenticate a peer.
-pub fn absorb_message(mut t: Transcript, body: Bytes) -> Result[(), wire.Error] {
+pub fn absorb_message(mut t: Transcript, body: Bytes) -> Result[(), wire.Error] noalloc {
     let n = list.len(body)
     if n > 65535 {
         return Error(TooLarge)
@@ -207,7 +231,7 @@ pub fn absorb_message(mut t: Transcript, body: Bytes) -> Result[(), wire.Error] 
                 return Error(Malformed)
             }
             absorb(mut t, FirstEphemeral, body)?
-            absorb(mut t, FirstPayload, [])
+            absorb(mut t, FirstPayload, list.slice(body, 32, n))
         },
         SecondEphemeral => {
             if n < 96 {

@@ -244,6 +244,39 @@ fn handshake_payload() {
 }
 
 @test
+fn noise_extension_limits() {
+    let mut p = result.unwrap(noise_wire.decode(payload()))
+    list.clear(mut p.stream_muxers)
+    list.clear(mut p.cert_hashes)
+    assert(noise_wire.encode(p) == Ok(clone(list.slice(payload(), 0, 104))))
+    for n in [125u64, 126u64, 127u64, 128u64, 16380u64, 16381u64, 16383u64, 16384u64, 65423u64] {
+        let mut cert: Bytes = []
+        list.fill(mut cert, n, 91)
+        p.cert_hashes = [take cert]
+        let raw = result.unwrap(noise_wire.encode(p))
+        let decoded = result.unwrap(noise_wire.decode(raw))
+        assert(decoded.cert_hashes == p.cert_hashes && list.is_empty(decoded.stream_muxers))
+        if n == 65423 {
+            assert(list.len(raw) == 65535)
+        }
+    }
+    list.push(mut p.cert_hashes[0], 91)
+    assert(noise_wire.encode(p) == Error(TooLarge))
+    let mut raw = payload()
+    for i in 0u64 .. 20 {
+        list.append(mut raw, [34, 7, 10, 1, int.narrow(i), 18, 2, 47, 97])
+    }
+    let many = result.unwrap(noise_wire.decode(raw))
+    let roundtrip = result.unwrap(noise_wire.decode(result.unwrap(noise_wire.encode(many))))
+    assert(list.len(roundtrip.cert_hashes) == 21 && list.len(roundtrip.stream_muxers) == 21)
+    assert(roundtrip.cert_hashes[0] == b"abc" && roundtrip.stream_muxers[0] == "/yamux/1.0.0")
+    for i in 0u64 .. 20 {
+        assert(roundtrip.cert_hashes[i + 1] == [int.narrow(i)])
+        assert(roundtrip.stream_muxers[i + 1] == "/a")
+    }
+}
+
+@test
 fn identify_vector() {
     let expected = result.unwrap(multiformats.multihash(0, key()))
     let mut raw = message()
@@ -542,6 +575,59 @@ fn identify_short_writes_and_unknown_fields() {
         let mut at = 0u64
         assert(wire.feed(mut r, hex(partial), mut at) == Ok(None))
         assert(wire.finish(r) == Error(Truncated))
+    }
+}
+
+@test
+fn noise_token_limits() {
+    assert(string.byte_len(noise_wire.NAME) == 32)
+    let mut t = noise_wire.transcript(b"bounds")
+    let mut data: Bytes = []
+    list.fill(mut data, 65536, 91)
+    let bounds: Inline[
+        (noise_wire.Token, u64, u64),
+        7,
+    ] = [
+        (FirstEphemeral, 32u64, 32u64),
+        (FirstPayload, 0u64, 65503u64),
+        (SecondEphemeral, 32u64, 32u64),
+        (SecondStatic, 48u64, 48u64),
+        (SecondPayload, 16u64, 65455u64),
+        (ThirdStatic, 48u64, 48u64),
+        (ThirdPayload, 16u64, 65487u64),
+    ]
+    for (token, lo, hi) in bounds {
+        let before = noise_wire.hash(t)
+        if lo > 0 {
+            assert(noise_wire.absorb(mut t, token, list.slice(data, 0, lo - 1)) == Error(Malformed))
+        }
+        assert(noise_wire.absorb(mut t, token, list.slice(data, 0, hi + 1)) == Error(Malformed))
+        assert(noise_wire.next(t) == token && noise_wire.hash(t) == before)
+        let value = list.slice(data, 0, hi)
+        let mut input = clone(before)
+        list.append(mut input, value)
+        let digest = std.sha256.hash(input)
+        result.unwrap(noise_wire.absorb(mut t, token, value))
+        assert(noise_wire.hash(t) == bytebuf.view_inline(digest, 0, 32))
+    }
+    let final_hash = noise_wire.hash(t)
+    assert(noise_wire.absorb(mut t, Complete, []) == Error(Malformed))
+    assert(noise_wire.next(t) == Complete && noise_wire.hash(t) == final_hash)
+}
+
+@test
+fn first_message_mixes_empty_payload() {
+    let data = bytes_in_order(128)
+    for offset in [0u64, 1u64, 31u64, 32u64, 63u64, 64u64, 96u64] {
+        let prologue = list.slice(data, 0, offset)
+        let body = list.slice(data, offset, offset + 32)
+        let mut message = noise_wire.transcript(prologue)
+        let mut tokens = noise_wire.transcript(prologue)
+        result.unwrap(noise_wire.absorb_message(mut message, body))
+        result.unwrap(noise_wire.absorb(mut tokens, FirstEphemeral, body))
+        result.unwrap(noise_wire.absorb(mut tokens, FirstPayload, []))
+        assert(noise_wire.next(message) == SecondEphemeral)
+        assert(noise_wire.hash(message) == noise_wire.hash(tokens))
     }
 }
 

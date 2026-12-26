@@ -37,6 +37,11 @@ fn key_data(data: Bytes) -> Result[View[Bytes], Error] in data {
     Ok(raw)
 }
 
+pkg fn key_kind(data: Bytes) -> Result[u8, Error] {
+    let _ = key_data(data)?
+    Ok(data[1])
+}
+
 pub fn decode(data: Bytes) -> Result[PublicKey, Error] {
     let raw = key_data(data)?
     Ok(PublicKey(kind: data[1], data: clone(raw)))
