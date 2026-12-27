@@ -248,6 +248,6 @@ pub fn absorb_message(mut t: Transcript, body: Bytes) -> Result[(), wire.Error] 
             absorb(mut t, ThirdStatic, list.slice(body, 0, 48))?
             absorb(mut t, ThirdPayload, list.slice(body, 48, n))
         },
-        _ => Error(Malformed),
+        FirstPayload | SecondStatic | SecondPayload | ThirdPayload | Complete => Error(Malformed),
     }
 }

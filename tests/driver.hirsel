@@ -78,7 +78,17 @@ fn fragmented_tcp(tasks: Tasks) waits {
             Error(
                 Blocked,
             ) => result.unwrap(tcp.pump(mut b, mut server_read, mut server_write, until)),
-            Error(_) => assert(false),
+            Error(
+                yamux.Limit
+                    | yamux.Closed
+                    | yamux.Protocol
+                    | yamux.Truncated
+                    | yamux.Reset(..)
+                    | yamux.Uncertain
+                    | yamux.Unknown
+                    | yamux.Transport
+                    | yamux.Remote(..),
+            ) => assert(false),
         }
     }
     assert(data == b"hello")
@@ -368,7 +378,17 @@ fn answers(take end: End) -> Result[(), String] waits {
                         open[i].got += list.len(data)
                     },
                     Error(Blocked) => break,
-                    Error(_) => return Error("the server lost a call"),
+                    Error(
+                        yamux.Limit
+                            | yamux.Closed
+                            | yamux.Protocol
+                            | yamux.Truncated
+                            | yamux.Reset(..)
+                            | yamux.Uncertain
+                            | yamux.Unknown
+                            | yamux.Transport
+                            | yamux.Remote(..),
+                    ) => return Error("the server lost a call"),
                 }
             }
             if !open[i].replied && (calls.upload || ended) {
@@ -398,7 +418,16 @@ fn answers(take end: End) -> Result[(), String] waits {
                 }
                 return Ok(())
             },
-            Error(_) => return Error("the server lost its connection"),
+            Error(
+                yamux.Limit
+                    | yamux.Blocked
+                    | yamux.Protocol
+                    | yamux.Truncated
+                    | yamux.Reset(..)
+                    | yamux.Unknown
+                    | yamux.Transport
+                    | yamux.Remote(..),
+            ) => return Error("the server lost its connection"),
         }
     }
 }
@@ -447,7 +476,16 @@ fn asks(take end: End) -> Result[(), String] waits {
                         ended = true
                         break
                     },
-                    Error(_) => return Error("the client lost a call"),
+                    Error(
+                        yamux.Limit
+                            | yamux.Closed
+                            | yamux.Protocol
+                            | yamux.Truncated
+                            | yamux.Uncertain
+                            | yamux.Unknown
+                            | yamux.Transport
+                            | yamux.Remote(..),
+                    ) => return Error("the client lost a call"),
                 }
             }
             if !open[i].written && (!calls.upload || ended) {
@@ -460,7 +498,16 @@ fn asks(take end: End) -> Result[(), String] waits {
                         open[i].written = true
                     },
                     Error(Blocked) | Error(Reset(_)) => (),
-                    Error(_) => return Error("the client cannot send"),
+                    Error(
+                        yamux.Limit
+                            | yamux.Closed
+                            | yamux.Protocol
+                            | yamux.Truncated
+                            | yamux.Uncertain
+                            | yamux.Unknown
+                            | yamux.Transport
+                            | yamux.Remote(..),
+                    ) => return Error("the client cannot send"),
                 }
             }
             result.unwrap(tcp.flush(mut c, mut output, until))

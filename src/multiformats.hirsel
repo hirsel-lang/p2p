@@ -18,7 +18,13 @@ pub fn read_varint(data: Bytes, mut at: u64) -> Result[u64, Error] {
             } else {
                 Short
             },
-            _ => Invalid,
+            std.cursor.Bounds
+                | std.cursor.Width
+                | std.cursor.Overflow
+                | std.cursor.NonCanonical
+                | std.cursor.Invalid
+                | std.cursor.Trailing
+                | std.cursor.Limit => Invalid,
         }
     if x >> 63 != 0 {
         return Error(Invalid)

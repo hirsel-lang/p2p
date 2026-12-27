@@ -633,7 +633,17 @@ fn reading_one_stream_does_not_take_the_others_turn() {
         for id in [first, second] {
             match yamux.send(mut a, id, block) {
                 Ok(_) | Error(Blocked) => (),
-                Error(_) => assert(false),
+                Error(
+                    yamux.Limit
+                        | yamux.Closed
+                        | yamux.Protocol
+                        | yamux.Truncated
+                        | yamux.Reset(..)
+                        | yamux.Uncertain
+                        | yamux.Unknown
+                        | yamux.Transport
+                        | yamux.Remote(..),
+                ) => assert(false),
             }
         }
         assert(yamux.recv(mut a, first, yamux.QUANTUM) == Ok(clone(block)))

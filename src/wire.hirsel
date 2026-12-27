@@ -152,7 +152,13 @@ fn refusal(take e: proto.wire.Error) -> Error {
     match e {
         Truncated(..) => Truncated,
         LengthOverrun(..) => Truncated,
-        _ => Malformed,
+        proto.wire.VarintOverflow(..)
+            | proto.wire.BadTag(..)
+            | proto.wire.Group(..)
+            | proto.wire.Depth(..)
+            | proto.wire.Utf8(..)
+            | proto.wire.TooLarge(..)
+            | proto.wire.Required(..) => Malformed,
     }
 }
 

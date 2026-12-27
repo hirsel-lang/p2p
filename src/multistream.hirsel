@@ -191,6 +191,6 @@ pub fn finish(s: Session) -> Result[(), wire.Error] {
         Selected(_) => Ok(()),
         Unavailable => Error(NoCommonProtocol),
         Failed => Error(Malformed),
-        _ => Error(Truncated),
+        Header | Negotiating => Error(Truncated),
     }
 }
