@@ -94,6 +94,13 @@ jobs:
         local/interop@1/synthetic_peer_laws/negative_loopback
         local/interop@1/synthetic_peer_laws/ping_loopback
         local/interop@1/synthetic_peer_laws/yamux_loopback
+        hirsel.ai/p2p@1/streams/full_table_preserves_wire_order_across_resets
+        hirsel.ai/p2p@1/streams/receiving_stream_moves_during_frame
+        hirsel.ai/p2p@1/vectors/address_component_boundaries
+        hirsel.ai/p2p@1/vectors/first_message_mixes_empty_payload
+        hirsel.ai/p2p@1/vectors/noise_extension_limits
+        hirsel.ai/p2p@1/vectors/noise_token_limits
+        hirsel.ai/p2p@1/yamux/interleaved_stream_table_matches_scan
       floors: '{". --grant Tasks":44,"tools --grant Tasks --grant Clock --grant ''Net=Connect 127.0.0.1/32 1-65535;Listen 127.0.0.1/32 0-65535''":5,"tools/mixed --grant Tasks":1}'
       corpus: |-
         . --grant Tasks --exact hirsel.ai/p2p@1/vectors/addresses
