@@ -134,8 +134,11 @@ pub fn ask(mut w: World) -> Result[u64, String] {
 fn offer(mut l: link.Link, id: u32, data: Bytes) -> Result[u64, String] {
     match p2p.yamux.send(mut l.c, id, data) {
         Ok(n) => Ok(n),
-        Error(Blocked) => Ok(0),
-        Error(e) => Error("stream \(id) cannot send: \(link.why(e))"),
+        Error(e) => if e == Blocked {
+            Ok(0)
+        } else {
+            Error("stream \(id) cannot send: \(link.why(e))")
+        },
     }
 }
 
@@ -165,8 +168,11 @@ fn pull(mut l: link.Link, id: u32, chosen: bool) -> Result[Got, String] {
             l.drained = false
             Ok(Some(take data))
         },
-        Error(Blocked) => Ok(Nothing),
-        Error(e) => Error("stream \(id) cannot receive: \(link.why(e))"),
+        Error(e) => if e == Blocked {
+            Ok(Nothing)
+        } else {
+            Error("stream \(id) cannot receive: \(link.why(e))")
+        },
     }
 }
 
@@ -180,7 +186,7 @@ fn negotiate(
     match p2p.multistream.status(s) {
         Selected(take p) => Ok(Some(take p)),
         Unavailable => Error("the peer refused the stream's protocol"),
-        _ => Ok(None),
+        p2p.multistream.Header | p2p.multistream.Negotiating | p2p.multistream.Failed => Ok(None),
     }
 }
 
@@ -203,8 +209,11 @@ fn released(mut l: link.Link, id: u32) -> Result[bool, String] {
             mixed.tap.forget(mut l.went, id)
             Ok(true)
         },
-        Error(Blocked) => Ok(false),
-        Error(e) => Error("stream \(id) cannot be released: \(link.why(e))"),
+        Error(e) => if e == Blocked {
+            Ok(false)
+        } else {
+            Error("stream \(id) cannot be released: \(link.why(e))")
+        },
     }
 }
 
@@ -340,8 +349,11 @@ fn adopt(mut w: World) -> Result[bool, String] {
                 )
                 moved = true
             },
-            Error(Blocked) => return Ok(moved),
-            Error(e) => return Error("cannot accept: \(link.why(e))"),
+            Error(e) => return if e == Blocked {
+                Ok(moved)
+            } else {
+                Error("cannot accept: \(link.why(e))")
+            },
         }
     }
 }
@@ -360,9 +372,15 @@ fn step_serve(mut l: link.Link, me: link.Identity, mut s: Serve) -> Result[bool,
                 65536
             }
             match p2p.yamux.recv(mut l.c, s.id, max) {
-                Error(Blocked) => break,
-                Error(Reset(code)) => return ended(mut l, mut s, code),
-                Error(e) => return Error("served stream \(s.id): \(link.why(e))"),
+                Error(e) => {
+                    if e == Blocked {
+                        break
+                    }
+                    if let Reset(code) = e {
+                        return ended(mut l, mut s, code)
+                    }
+                    return Error("served stream \(s.id): \(link.why(e))")
+                },
                 Ok(take data) => {
                     if list.is_empty(data) {
                         s.closing = true
@@ -404,9 +422,14 @@ fn step_serve(mut l: link.Link, me: link.Identity, mut s: Serve) -> Result[bool,
                 moved = true
             }
         },
-        Error(Blocked) | Error(Closed) => (),
-        Error(Reset(code)) => return ended(mut l, mut s, code),
-        Error(e) => return Error("served stream \(s.id): \(link.why(e))"),
+        Error(e) => {
+            if let Reset(code) = e {
+                return ended(mut l, mut s, code)
+            }
+            if e != Blocked && e != Closed {
+                return Error("served stream \(s.id): \(link.why(e))")
+            }
+        },
     }
     if s.closing && !s.closed && list.is_empty(s.reply) {
         p2p.yamux.close(mut l.c, s.id) ?=> |e| "cannot close: \(link.why(e))"

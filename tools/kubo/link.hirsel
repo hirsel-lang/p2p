@@ -91,7 +91,7 @@ fn choose(mut h: Raw, dialer: bool, protocol: String) -> Result[(), String] wait
         match p2p.multistream.status(s) {
             Selected(_) => return Ok(()),
             Unavailable => return Error("the peer refused \(protocol)"),
-            _ => (),
+            p2p.multistream.Header | p2p.multistream.Negotiating | p2p.multistream.Failed => (),
         }
         if list.is_empty(h.left) {
             more(mut h)?
@@ -212,11 +212,13 @@ pub fn turn(mut l: Link, wait: bool) -> Result[(), String] waits {
                 moved = true
                 arrive(mut l, input)?
             },
-            Error(TimedOut) => {
+            Error(e) => {
+                let TimedOut = e else {
+                    return Error("receive failed: \(net_why(e))")
+                }
                 l.input = take input
                 break
             },
-            Error(e) => return Error("receive failed: \(net_why(e))"),
         }
         l.input = take input
     }
@@ -225,8 +227,11 @@ pub fn turn(mut l: Link, wait: bool) -> Result[(), String] waits {
             Ok(_) => {
                 l.full = false
             },
-            Error(TimedOut) => break,
-            Error(e) => return Error("send failed: \(net_why(e))"),
+            Error(e) => if let TimedOut = e {
+                break
+            } else {
+                return Error("send failed: \(net_why(e))")
+            },
         }
     }
     while !l.full {
@@ -249,17 +254,19 @@ pub fn turn(mut l: Link, wait: bool) -> Result[(), String] waits {
                 l.at += n
                 moved = true
             },
-            Error(TimedOut) => {
+            Error(e) => {
+                let TimedOut = e else {
+                    return Error("send failed: \(net_why(e))")
+                }
                 l.full = true
             },
-            Error(e) => return Error("send failed: \(net_why(e))"),
         }
     }
     if wait && !moved {
         match channel.receive_until(l.noted, l.until) {
             Ok(_) => (),
             Error(Empty) => return Error("nothing more arrived before the deadline"),
-            Error(_) => return Error("the note channel closed"),
+            Error(Closed) => return Error("the note channel closed"),
         }
     }
     Ok(())
@@ -283,6 +290,12 @@ pub fn net_why(e: NetError) -> String {
         Aborted => "aborted",
         Denied => "denied",
         Other(n) => "error \(n)",
-        _ => "network error",
+        Unreachable
+            | InUse
+            | Tls(..)
+            | BoundNotListening(..)
+            | Oversize(..)
+            | Exhausted
+            | NoSpace => "network error",
     }
 }
