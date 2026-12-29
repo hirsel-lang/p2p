@@ -677,7 +677,7 @@ fn write(mut s: Stream, data: Bytes) {
         return
     }
     let mut frame: Bytes = list.with_capacity(HEADER + list.len(data))
-    head(mut frame, 0, 0, s.id, 0)
+    frame = head(take frame, 0, 0, s.id, 0)
     list.append(mut frame, data)
     s.tx = Some(take frame)
 }
@@ -775,22 +775,23 @@ pub fn take_pong(mut c: Connection) -> Option[u32] {
     replace(mut c.pong, None)
 }
 
-fn head(mut out: Bytes, kind: u8, flags: u16, id: u32, value: u32) {
+fn head(take out: Bytes, kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
     let first: u64 = (int.widen(kind) << 48) | (int.widen(flags) << 32) | int.widen(id)
     list.put_word_be(mut out, first)
     list.put_word_be(mut out, value)
+    take out
 }
 
 /// Encodes one Yamux header in wire order.
 pub fn encode_header(kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
     let mut out: Bytes = list.with_capacity(HEADER)
-    head(mut out, kind, flags, id, value)
+    out = head(take out, kind, flags, id, value)
     take out
 }
 
 /// Encodes one header into an existing 12-byte buffer, retaining its allocation.
 pub fn encode_header_into(
-    mut out: Bytes,
+    take out: Bytes,
     kind: u8,
     flags: u16,
     id: u32,
@@ -800,8 +801,8 @@ pub fn encode_header_into(
         return Error(Limit)
     }
     list.clear(mut out)
-    head(mut out, kind, flags, id, value)
-    Ok(replace(mut out, []))
+    let out = head(take out, kind, flags, id, value)
+    Ok(out)
 }
 
 fn packet(kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
