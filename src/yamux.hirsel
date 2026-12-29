@@ -81,11 +81,6 @@ type Opens {
     len: u64,
 }
 
-type Ready {
-    words: Inline[u64, 8],
-    summary: u64,
-}
-
 pub opaque type Connection {
     client: bool,
     slots: u64,
@@ -102,7 +97,7 @@ pub opaque type Connection {
     local_next: u64,
     remote_last: u32,
     skipped: List[Gap],
-    writes: Ready,
+    writes: std.bitset.BitSet,
     credits: std.bitset.BitSet,
     turn: u64,
     credited: u64,
@@ -153,16 +148,13 @@ fn growing(count: u64) -> u64 {
     order.max(
         storage(HEADER + QUANTUM),
         order.max(
-            option.unwrap(charge.seq(bytes[Stream], order.min(2 * count, 256))),
+            option.unwrap(charge.seq(bytes[Stream], 2 * count)),
             option.unwrap(charge.seq(bytes[Option[Header]], CONTROLS / 2)),
         ),
     )
 }
 
 pub fn reservation(count: u64) -> Result[u64, Error] {
-    if count > 256 {
-        return Error(Limit)
-    }
     Ok(
         fixed(count)
             + TAIL
@@ -183,8 +175,14 @@ pub fn reservation(count: u64) -> Result[u64, Error] {
 
 fn fitting(budget: u64) -> Result[u64, Error] {
     let mut slots = 0u64
-    while slots < 256 && reservation(slots + 1)? <= budget {
-        slots += 1
+    loop {
+        let Some(next) = int.checked_add(slots, 1) else {
+            break
+        }
+        if reservation(next)? > budget {
+            break
+        }
+        slots = next
     }
     Ok(slots)
 }
@@ -196,7 +194,7 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
     if reservation(slots)? != budget {
         slots = fitting(budget - aside(budget))?
     }
-    if slots == 0 || pending_max == 0 || pending_max > 256 {
+    if slots == 0 || pending_max == 0 || pending_max > LINE {
         return Error(Limit)
     }
     let blocks = (budget - reservation(slots)?) / storage(QUANTUM)
@@ -219,7 +217,7 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         },
         remote_last: 0,
         skipped: [],
-        writes: Ready(words: [0, 0, 0, 0, 0, 0, 0, 0], summary: 0),
+        writes: std.bitset.new(2 * slots),
         credits: std.bitset.new(2 * slots),
         turn: 0,
         credited: 0,
@@ -461,44 +459,20 @@ fn abandoned(c: Connection, i: u64) -> bool {
     c.received_away && c.streams[i].pending && !c.streams[i].inbound
 }
 
-fn mark(mut b: Ready, i: u64) {
-    b.words[i >> 6] = b.words[i >> 6] | (1u64 << (i & 63))
-    b.summary = b.summary | (1u64 << (i >> 6))
+fn mark(mut b: std.bitset.BitSet, i: u64) {
+    std.bitset.set(mut b, i)
 }
 
-fn unmark(mut b: Ready, i: u64) -> bool {
-    let bit = 1u64 << (i & 63)
-    let word = b.words[i >> 6]
-    if word & bit == 0 {
+fn unmark(mut b: std.bitset.BitSet, i: u64) -> bool {
+    if !std.bitset.get(b, i) {
         return false
     }
-    b.words[i >> 6] = word ^ bit
-    if word == bit {
-        b.summary = b.summary ^ (1u64 << (i >> 6))
-    }
+    std.bitset.clear(mut b, i)
     true
 }
 
-fn next_write(mut b: Ready, start: u64) -> Option[u64] {
-    if b.summary == 0 {
-        return None
-    }
-    let mut w = (start >> 6) & 7
-    let mut word = b.words[w] & (0xffffffffffffffffu64 << (start & 63))
-    if word == 0 {
-        let later = b.summary & (0xfffffffffffffffeu64 << w)
-        w = int.widen(int.trailing_zeros(
-            if later != 0 {
-                later
-            } else {
-                b.summary
-            },
-        ))
-        word = b.words[w]
-    }
-    let i = (w << 6) | int.widen(int.trailing_zeros(word))
-    let _ = unmark(mut b, i)
-    Some(i)
+fn next_write(mut b: std.bitset.BitSet, start: u64) -> Option[u64] {
+    next_ready(mut b, start)
 }
 
 fn move_ready(mut bits: std.bitset.BitSet, i: u64, last: u64) {

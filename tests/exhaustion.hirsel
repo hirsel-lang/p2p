@@ -43,13 +43,16 @@ fn check_stream_table(c: Connection) {
 @test
 fn interleaved_stream_table_matches_scan() {
     let mut rng = std.rand.new(0x73747265616d, 7)
-    for slots in [1u64, 2u64, 8u64, 33u64, 128u64, 256u64] {
-        let mut c = result.unwrap(new(true, result.unwrap(reservation(slots)), slots))
+    for slots in [1u64, 2u64, 8u64, 33u64, 128u64, 256u64, 1024u64] {
+        let mut c = result
+            .unwrap(new(true, result.unwrap(reservation(slots)), std.order.min(slots, 256)))
         let mut peer = 0u32
         for _ in 0u64 .. slots {
             let _ = result.unwrap(open_stream(mut c))
             check_stream_table(c)
-            let _ = option.unwrap(poll_output(mut c))
+            let frame = option.unwrap(poll_output(mut c))
+            let id: u32 = list.word_be(frame, 4)
+            result.unwrap(feed(mut c, packet(1, ACK, id, 0)))
             check_stream_table(c)
         }
         for _ in 0u64 .. 4096 {
