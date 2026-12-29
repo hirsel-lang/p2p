@@ -144,7 +144,7 @@ fn ended(mut c: Connection) {
             continue
         }
         if window.extra > 0 && window.consumed > 0 {
-            std.bitset.set(mut c.credits, i)
+            mark(mut c.credits, mut c.credit_count, i)
         }
         if !clear {
             let needed = int.saturating_sub(turned * usual / c.rtt, WINDOW)
@@ -167,7 +167,7 @@ fn ended(mut c: Connection) {
             continue
         }
         c.streams[i].window = window
-        std.bitset.set(mut c.credits, i)
+        mark(mut c.credits, mut c.credit_count, i)
         c.streams[i].keep = window.extra
         c.spare = spare
         c.longest = std.order.max(c.longest, window.extra)

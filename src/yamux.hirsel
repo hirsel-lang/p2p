@@ -98,7 +98,9 @@ pub opaque type Connection {
     remote_last: u32,
     skipped: List[Gap],
     writes: std.bitset.BitSet,
+    write_count: u64,
     credits: std.bitset.BitSet,
+    credit_count: u64,
     turn: u64,
     credited: u64,
     control: Deque[Header],
@@ -228,7 +230,9 @@ pub fn new(client: bool, budget: u64, pending_max: u64) -> Result[Connection, Er
         remote_last: 0,
         skipped: [],
         writes: std.bitset.new(2 * slots),
+        write_count: 0,
         credits: std.bitset.new(2 * slots),
+        credit_count: 0,
         turn: 0,
         credited: 0,
         control: deque.new(),
@@ -443,11 +447,11 @@ fn remove(mut c: Connection, i: u64) {
     } else if c.receiving_idx == Some(last) {
         c.receiving_idx = Some(i)
     }
-    let _ = unmark(mut c.writes, i)
-    if unmark(mut c.writes, last) {
-        mark(mut c.writes, i)
+    let _ = unmark(mut c.writes, mut c.write_count, i)
+    if unmark(mut c.writes, mut c.write_count, last) {
+        mark(mut c.writes, mut c.write_count, i)
     }
-    move_ready(mut c.credits, i, last)
+    move_ready(mut c.credits, mut c.credit_count, i, last)
     if i != last {
         list.swap(mut c.streams, i, last)
         map.insert(mut c.stream_index, c.streams[i].id, i)
@@ -469,37 +473,48 @@ fn abandoned(c: Connection, i: u64) -> bool {
     c.received_away && c.streams[i].pending && !c.streams[i].inbound
 }
 
-fn mark(mut b: std.bitset.BitSet, i: u64) {
-    std.bitset.set(mut b, i)
+fn mark(mut b: std.bitset.BitSet, mut count: u64, i: u64) {
+    if !std.bitset.get(b, i) {
+        std.bitset.set(mut b, i)
+        count += 1
+    }
 }
 
-fn unmark(mut b: std.bitset.BitSet, i: u64) -> bool {
+fn unmark(mut b: std.bitset.BitSet, mut count: u64, i: u64) -> bool {
     if !std.bitset.get(b, i) {
         return false
     }
     std.bitset.clear(mut b, i)
+    count -= 1
     true
 }
 
-fn next_write(mut b: std.bitset.BitSet, start: u64) -> Option[u64] {
-    next_ready(mut b, start)
+fn next_write(mut b: std.bitset.BitSet, mut count: u64, start: u64) -> Option[u64] {
+    next_ready(mut b, mut count, start)
 }
 
-fn move_ready(mut bits: std.bitset.BitSet, i: u64, last: u64) {
-    std.bitset.clear(mut bits, i)
+fn move_ready(mut bits: std.bitset.BitSet, mut count: u64, i: u64, last: u64) {
+    if std.bitset.get(bits, i) {
+        std.bitset.clear(mut bits, i)
+        count -= 1
+    }
     if std.bitset.get(bits, last) {
         std.bitset.set(mut bits, i)
         std.bitset.clear(mut bits, last)
     }
 }
 
-fn next_ready(mut bits: std.bitset.BitSet, start: u64) -> Option[u64] {
+fn next_ready(mut bits: std.bitset.BitSet, mut count: u64, start: u64) -> Option[u64] {
+    if count == 0 {
+        return None
+    }
     let mut next = std.bitset.next_set(bits, start)
     if next == None && start > 0 {
         next = std.bitset.next_set(bits, 0)
     }
     if let Some(i) = next {
         std.bitset.clear(mut bits, i)
+        count -= 1
     }
     next
 }
@@ -712,7 +727,7 @@ pub fn send(mut c: Connection, id: u32, data: Bytes) -> Result[u64, Error] {
     let i = ready(c, id)?
     let n = offer(mut c.streams[i], data)?
     if n > 0 {
-        mark(mut c.writes, i)
+        mark(mut c.writes, mut c.write_count, i)
     }
     Ok(n)
 }
@@ -720,7 +735,7 @@ pub fn send(mut c: Connection, id: u32, data: Bytes) -> Result[u64, Error] {
 pub fn close(mut c: Connection, id: u32) -> Result[(), Error] {
     let i = ready(c, id)?
     c.streams[i].closing = true
-    mark(mut c.writes, i)
+    mark(mut c.writes, mut c.write_count, i)
     Ok(())
 }
 
@@ -824,7 +839,7 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
     if let Some(take out) = probe(mut c) {
         return Some(take out)
     }
-    while let Some(i) = next_ready(mut c.credits, c.credited) {
+    while let Some(i) = next_ready(mut c.credits, mut c.credit_count, c.credited) {
         if abandoned(c, i) || c.streams[i].remote_fin || c.streams[i].reset != None {
             continue
         }
@@ -835,7 +850,7 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
             return Some(packet(1, 0, c.streams[i].id, int.narrow(delta)))
         }
     }
-    while let Some(i) = next_write(mut c.writes, c.turn) {
+    while let Some(i) = next_write(mut c.writes, mut c.write_count, c.turn) {
         let n = queued(c.streams[i])
         // Go peers act on a FIN before they store its frame's body, so a waiting reader would miss
         // the body. The FIN goes in a frame of its own.
@@ -862,7 +877,7 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
         }
         // A FIN left for the next round would hold back the end of every stream in a large batch.
         c.turn = if c.streams[i].closing && !fin {
-            mark(mut c.writes, i)
+            mark(mut c.writes, mut c.write_count, i)
             i
         } else {
             i + 1
