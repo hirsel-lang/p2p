@@ -259,7 +259,7 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
     Ok(())
 }
 
-fn decode_at(data: Bytes, at: u64) -> Header {
+fn decode_at(data: Bytes, at: u64) -> Header noalloc {
     Header(
         kind: data[at + 1],
         flags: list.word_be(data, at + 2),
@@ -280,7 +280,7 @@ fn process(mut c: Connection, version: u8, h: Header) -> Result[(), Error] {
 }
 
 /// Decodes exactly one 12-byte Yamux header.
-pub fn decode_header(data: Bytes) -> Result[(u8, u16, u32, u32), Error] {
+pub fn decode_header(data: Bytes) -> Result[(u8, u16, u32, u32), Error] noalloc {
     if list.len(data) < HEADER {
         return Error(Truncated)
     }
@@ -322,12 +322,7 @@ pub fn step(mut c: Connection, data: Bytes, mut at: u64) -> Result[(), Error] {
                 return Ok(())
             }
             let version = c.header[0]
-            let h = Header(
-                kind: c.header[1],
-                flags: list.word_be(c.header, 2),
-                id: list.word_be(c.header, 4),
-                value: list.word_be(c.header, 8),
-            )
+            let h = decode_at(c.header, 0)
             list.clear(mut c.header)
             if let Error(e) = process(mut c, version, h) {
                 if !c.dead {

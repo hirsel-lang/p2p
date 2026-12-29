@@ -108,4 +108,53 @@ fn interleaved_stream_table_matches_scan() {
         }
         assert(list.capacity(c.streams) <= KEPT)
     }
+    // Verify reservation(slots) covers a worst-case connection under ChargeV1,
+    // including 2*slots table growth, full receive/send buffers, controls, skips and open queues.
+    let mut chunk: Bytes = list.with_capacity(QUANTUM)
+    list.fill(mut chunk, QUANTUM, 0x5au8)
+    for slots in [1u64, 16u64, 256u64, 1024u64] {
+        let budget = result.unwrap(reservation(slots))
+        let run = bound bytes budget {
+            isolate(
+                fn() {
+                    let mut c = result.unwrap(new(false, budget, std.order.min(slots, 256)))
+                    // Leave `slots` ended-but-unreleased streams so `c.streams` grows to `2 * slots`.
+                    for k in 0u64 .. slots {
+                        let id: u32 = int.narrow(4 * k + 3)
+                        let h = encode_header(1, SYN | FIN, id, 0)
+                        result.unwrap(feed(mut c, bytebuf.view_inline(h, 0, HEADER)))
+                        assert(accept_stream(mut c) == Ok(id))
+                        assert(poll_output(mut c) != None)
+                        result.unwrap(close(mut c, id))
+                        assert(poll_output(mut c) != None)
+                    }
+                    // Now open `slots` live streams and fill every receive window and send slot.
+                    for k in 0u64 .. slots {
+                        let id: u32 = int.narrow(4 * (slots + k) + 3)
+                        let h = encode_header(1, SYN, id, 0)
+                        result.unwrap(feed(mut c, bytebuf.view_inline(h, 0, HEADER)))
+                        assert(accept_stream(mut c) == Ok(id))
+                        assert(poll_output(mut c) != None)
+                        let dh = encode_header(0, 0, id, int.narrow(QUANTUM))
+                        for _ in 0u64 .. WINDOW / QUANTUM {
+                            result.unwrap(feed(mut c, bytebuf.view_inline(dh, 0, HEADER)))
+                            result.unwrap(feed(mut c, chunk))
+                        }
+                        assert(send(mut c, id, chunk) == Ok(QUANTUM))
+                    }
+                    // Fill queued local opens and control replies as well.
+                    for _ in 0u64 .. LINE {
+                        assert(result.is_ok(open_stream(mut c)))
+                    }
+                    for k in 0u64 .. CONTROLS {
+                        let ph = encode_header(2, SYN, 0, int.narrow(k + 1))
+                        result.unwrap(feed(mut c, bytebuf.view_inline(ph, 0, HEADER)))
+                    }
+                    assert(active(c) == 2 * slots)
+                    assert(c.taken == slots * PLACE)
+                },
+            )
+        }
+        assert(result.is_ok(result.unwrap(run)))
+    }
 }

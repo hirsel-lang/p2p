@@ -144,11 +144,21 @@ fn fixed(count: u64) -> u64 {
 }
 
 /// The largest table still held while its replacement is filled.
+fn previous_room(limit: u64) -> u64 {
+    let mut room = 0u64
+    let mut prev = 0u64
+    while room < limit {
+        prev = room
+        room = order.min(limit, order.max(4, 2 * room))
+    }
+    prev
+}
+
 fn growing(count: u64) -> u64 {
     order.max(
         storage(HEADER + QUANTUM),
         order.max(
-            option.unwrap(charge.seq(bytes[Stream], 2 * count)),
+            option.unwrap(charge.seq(bytes[Stream], previous_room(2 * count))),
             option.unwrap(charge.seq(bytes[Option[Header]], CONTROLS / 2)),
         ),
     )
@@ -677,7 +687,7 @@ fn write(mut s: Stream, data: Bytes) {
         return
     }
     let mut frame: Bytes = list.with_capacity(HEADER + list.len(data))
-    frame = head(take frame, 0, 0, s.id, 0)
+    list.append(mut frame, bytebuf.view_inline(encode_header(0, 0, s.id, 0), 0, HEADER))
     list.append(mut frame, data)
     s.tx = Some(take frame)
 }
@@ -775,38 +785,26 @@ pub fn take_pong(mut c: Connection) -> Option[u32] {
     replace(mut c.pong, None)
 }
 
-fn head(take out: Bytes, kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
-    let first: u64 = (int.widen(kind) << 48) | (int.widen(flags) << 32) | int.widen(id)
-    list.put_word_be(mut out, first)
-    list.put_word_be(mut out, value)
-    take out
-}
-
 /// Encodes one Yamux header in wire order.
-pub fn encode_header(kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
-    let mut out: Bytes = list.with_capacity(HEADER)
-    out = head(take out, kind, flags, id, value)
-    take out
-}
-
-/// Encodes one header into an existing 12-byte buffer, retaining its allocation.
-pub fn encode_header_into(
-    take out: Bytes,
-    kind: u8,
-    flags: u16,
-    id: u32,
-    value: u32,
-) -> Result[Bytes, Error] {
-    if list.capacity(out) < HEADER {
-        return Error(Limit)
-    }
-    list.clear(mut out)
-    let out = head(take out, kind, flags, id, value)
-    Ok(out)
+pub fn encode_header(kind: u8, flags: u16, id: u32, value: u32) -> Inline[u8, 12] noalloc {
+    [
+        0u8,
+        kind,
+        int.truncate(flags >> 8),
+        int.truncate(flags),
+        int.truncate(id >> 24),
+        int.truncate(id >> 16),
+        int.truncate(id >> 8),
+        int.truncate(id),
+        int.truncate(value >> 24),
+        int.truncate(value >> 16),
+        int.truncate(value >> 8),
+        int.truncate(value),
+    ]
 }
 
 fn packet(kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
-    encode_header(kind, flags, id, value)
+    clone(bytebuf.view_inline(encode_header(kind, flags, id, value), 0, HEADER))
 }
 
 pub fn poll_output(mut c: Connection) -> Option[Bytes] {
