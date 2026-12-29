@@ -787,20 +787,12 @@ pub fn take_pong(mut c: Connection) -> Option[u32] {
 
 /// Encodes one Yamux header in wire order.
 pub fn encode_header(kind: u8, flags: u16, id: u32, value: u32) -> Inline[u8, 12] noalloc {
-    [
-        0u8,
-        kind,
-        int.truncate(flags >> 8),
-        int.truncate(flags),
-        int.truncate(id >> 24),
-        int.truncate(id >> 16),
-        int.truncate(id >> 8),
-        int.truncate(id),
-        int.truncate(value >> 24),
-        int.truncate(value >> 16),
-        int.truncate(value >> 8),
-        int.truncate(value),
-    ]
+    let mut out: Inline[u8, 12] = [0u8; 12]
+    out[1] = kind
+    inline.set_word_be(mut out, 2, flags)
+    inline.set_word_be(mut out, 4, id)
+    inline.set_word_be(mut out, 8, value)
+    out
 }
 
 fn packet(kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
