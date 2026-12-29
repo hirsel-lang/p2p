@@ -788,6 +788,16 @@ pub fn encode_header(kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
     take out
 }
 
+/// Encodes one header into an existing 12-byte buffer, retaining its allocation.
+pub fn encode_header_into(mut out: Bytes, kind: u8, flags: u16, id: u32, value: u32) -> Result[Bytes, Error] {
+    if list.capacity(out) < HEADER {
+        return Error(Limit)
+    }
+    list.clear(mut out)
+    head(mut out, kind, flags, id, value)
+    Ok(replace(mut out, []))
+}
+
 fn packet(kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
     encode_header(kind, flags, id, value)
 }
