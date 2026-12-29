@@ -259,15 +259,16 @@ fn stream_header(mut c: Connection, h: Header) -> Result[(), Error] {
     Ok(())
 }
 
-fn process(mut c: Connection) -> Result[(), Error] {
-    let version = c.header[0]
-    let h = Header(
-        kind: c.header[1],
-        flags: list.word_be(c.header, 2),
-        id: list.word_be(c.header, 4),
-        value: list.word_be(c.header, 8),
+fn decode_at(data: Bytes, at: u64) -> Header {
+    Header(
+        kind: data[at + 1],
+        flags: list.word_be(data, at + 2),
+        id: list.word_be(data, at + 4),
+        value: list.word_be(data, at + 8),
     )
-    list.clear(mut c.header)
+}
+
+fn process(mut c: Connection, version: u8, h: Header) -> Result[(), Error] {
     if version != 0 || h.kind > 3 {
         return Error(Protocol)
     }
@@ -278,6 +279,21 @@ fn process(mut c: Connection) -> Result[(), Error] {
     }
 }
 
+/// Decodes exactly one 12-byte Yamux header.
+pub fn decode_header(data: Bytes) -> Result[(u8, u16, u32, u32), Error] {
+    if list.len(data) < HEADER {
+        return Error(Truncated)
+    }
+    if list.len(data) > HEADER {
+        return Error(Limit)
+    }
+    let h = decode_at(data, 0)
+    if data[0] != 0 || h.kind > 3 {
+        return Error(Protocol)
+    }
+    Ok((h.kind, h.flags, h.id, h.value))
+}
+
 pub fn step(mut c: Connection, data: Bytes, mut at: u64) -> Result[(), Error] {
     if c.dead {
         return Error(Closed)
@@ -286,18 +302,40 @@ pub fn step(mut c: Connection, data: Bytes, mut at: u64) -> Result[(), Error] {
         return Error(Limit)
     }
     if c.left == 0 {
-        let n = order.min(12 - list.len(c.header), list.len(data) - at)
-        list.append(mut c.header, list.slice(data, at, at + n))
-        at += n
-        if list.len(c.header) < 12 {
-            return Ok(())
-        }
-        if let Error(e) = process(mut c) {
-            if !c.dead {
-                c.failure = true
+        let carried = list.len(c.header)
+        if carried == 0 && list.len(data) - at >= HEADER {
+            let version = data[at]
+            let h = decode_at(data, at)
+            at += HEADER
+            if let Error(e) = process(mut c, version, h) {
+                if !c.dead {
+                    c.failure = true
+                }
+                c.dead = true
+                return Error(e)
             }
-            c.dead = true
-            return Error(e)
+        } else {
+            let n = order.min(HEADER - carried, list.len(data) - at)
+            list.append(mut c.header, list.slice(data, at, at + n))
+            at += n
+            if list.len(c.header) < HEADER {
+                return Ok(())
+            }
+            let version = c.header[0]
+            let h = Header(
+                kind: c.header[1],
+                flags: list.word_be(c.header, 2),
+                id: list.word_be(c.header, 4),
+                value: list.word_be(c.header, 8),
+            )
+            list.clear(mut c.header)
+            if let Error(e) = process(mut c, version, h) {
+                if !c.dead {
+                    c.failure = true
+                }
+                c.dead = true
+                return Error(e)
+            }
         }
     }
     if c.left > 0 && at < list.len(data) {

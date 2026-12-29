@@ -781,10 +781,15 @@ fn head(mut out: Bytes, kind: u8, flags: u16, id: u32, value: u32) {
     list.put_word_be(mut out, value)
 }
 
-fn packet(kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
+/// Encodes one Yamux header in wire order.
+pub fn encode_header(kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
     let mut out: Bytes = list.with_capacity(HEADER)
     head(mut out, kind, flags, id, value)
     take out
+}
+
+fn packet(kind: u8, flags: u16, id: u32, value: u32) -> Bytes {
+    encode_header(kind, flags, id, value)
 }
 
 pub fn poll_output(mut c: Connection) -> Option[Bytes] {
