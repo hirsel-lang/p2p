@@ -145,7 +145,7 @@ fn fixed(count: u64) -> u64 {
         + growing(count)
 }
 
-/// The largest table still held while its replacement is filled.
+/// The row count of the previous table still held while its replacement up to `limit` is filled.
 fn previous_room(limit: u64) -> u64 {
     let mut room = 0u64
     let mut prev = 0u64
@@ -156,6 +156,7 @@ fn previous_room(limit: u64) -> u64 {
     prev
 }
 
+/// The largest table still held while its replacement is filled.
 fn growing(count: u64) -> u64 {
     order.max(
         storage(HEADER + QUANTUM),
@@ -487,10 +488,6 @@ fn unmark(mut b: std.bitset.BitSet, mut count: u64, i: u64) -> bool {
     std.bitset.clear(mut b, i)
     count -= 1
     true
-}
-
-fn next_write(mut b: std.bitset.BitSet, mut count: u64, start: u64) -> Option[u64] {
-    next_ready(mut b, mut count, start)
 }
 
 fn move_ready(mut bits: std.bitset.BitSet, mut count: u64, i: u64, last: u64) {
@@ -850,7 +847,7 @@ pub fn poll_output(mut c: Connection) -> Option[Bytes] {
             return Some(packet(1, 0, c.streams[i].id, int.narrow(delta)))
         }
     }
-    while let Some(i) = next_write(mut c.writes, mut c.write_count, c.turn) {
+    while let Some(i) = next_ready(mut c.writes, mut c.write_count, c.turn) {
         let n = queued(c.streams[i])
         // Go peers act on a FIN before they store its frame's body, so a waiting reader would miss
         // the body. The FIN goes in a frame of its own.

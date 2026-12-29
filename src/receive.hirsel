@@ -87,54 +87,21 @@ fn unload(mut s: Stream, n: u64) -> Bytes {
     if n == 0 {
         return []
     }
-    if s.head == 0 {
-        if let Some(take chunk) = deque.pop_front(mut s.rx) {
-            if list.len(chunk) == n && list.capacity(chunk) == n {
-                if deque.is_empty(s.rx) && deque.capacity(s.rx) > KEPT {
-                    s.rx = deque.new()
-                }
-                return take chunk
-            }
-            if list.len(chunk) > n {
-                let mut out: Bytes = list.with_capacity(n)
-                list.append(mut out, list.slice(chunk, 0, n))
-                s.head = n
-                deque.push_front(mut s.rx, take chunk)
-                return take out
-            }
-            let mut out = if list.capacity(chunk) >= n {
-                take chunk
-            } else {
-                let mut buf: Bytes = list.with_capacity(n)
-                list.append(mut buf, chunk)
-                take buf
-            }
-            while list.len(out) < n {
-                let Some(take next) = deque.pop_front(mut s.rx) else {
-                    break
-                }
-                let end = order.min(list.len(next), n - list.len(out))
-                list.append(mut out, list.slice(next, 0, end))
-                if end < list.len(next) {
-                    s.head = end
-                    deque.push_front(mut s.rx, take next)
-                }
-            }
-            if deque.is_empty(s.rx) && deque.capacity(s.rx) > KEPT {
-                s.rx = deque.new()
-            }
-            return take out
-        }
-        return []
-    }
-    let mut out: Bytes = list.with_capacity(n)
+    let mut out: Bytes = []
     while list.len(out) < n {
         let Some(take chunk) = deque.pop_front(mut s.rx) else {
             break
         }
         let from = s.head
-        let end = order.min(list.len(chunk), from + n - list.len(out))
         s.head = 0
+        if from == 0 && list.is_empty(out) && list.len(chunk) <= n && list.capacity(chunk) >= n {
+            out = take chunk
+            continue
+        }
+        if list.is_empty(out) {
+            out = list.with_capacity(n)
+        }
+        let end = order.min(list.len(chunk), from + n - list.len(out))
         list.append(mut out, list.slice(chunk, from, end))
         if end < list.len(chunk) {
             s.head = end
