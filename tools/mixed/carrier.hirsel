@@ -33,7 +33,7 @@ const ROOM: u64 = 65536
 
 const TAKES: u64 = 32
 
-fn sample(shared: SharedReceive, p: peer.Peer, now: u64) -> Option[Sample] waits {
+fn sample(shared: SharedReceive, p: peer.Peer, now: u64) -> Option[Sample] {
     let Ok(i) = host.shared_info(shared, KEY) else {
         return None
     }
@@ -68,7 +68,7 @@ fn why(e: p2p.yamux.Error) -> String {
 }
 
 /// The process's user and system time so far. Linux counts it in ticks of 10 ms.
-fn cpu(proc: Option[Dir]) -> Result[Option[u64], String] waits {
+fn cpu(proc: Option[Dir]) -> Result[Option[u64], String] {
     let Some(d) = proc else {
         return Ok(None)
     }
@@ -104,7 +104,7 @@ pub fn ticks(stat: String) -> Option[u64] {
 }
 
 /// Runs one peer over a socket until both have nothing left to do.
-pub fn socket(take job: Job) -> Result[Report, String] waits {
+pub fn socket(take job: Job) -> Result[Report, String] {
     let Job(
         client,
         socket: take s,

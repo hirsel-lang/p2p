@@ -109,7 +109,7 @@ fn options(a: Args) -> Result[Options, String] {
     Ok(take o)
 }
 
-fn read_file(d: Dir, name: String) -> Result[Bytes, String] waits {
+fn read_file(d: Dir, name: String) -> Result[Bytes, String] {
     let mut f = host.open(d, name, Read) ?=> |_| "cannot open \(name)"
     let mut out: Bytes = []
     loop {
@@ -121,7 +121,7 @@ fn read_file(d: Dir, name: String) -> Result[Bytes, String] waits {
     }
 }
 
-fn write_file(d: Dir, name: String, text: String) -> Result[(), String] waits {
+fn write_file(d: Dir, name: String, text: String) -> Result[(), String] {
     match host.remove(d, name) {
         Ok(()) | Error(NotFound) => (),
         Error(
@@ -138,13 +138,13 @@ fn pair(
     mut l: Listener,
     at: Addr,
     o: TcpOptions,
-) -> Result[(Socket, Socket), String] waits {
+) -> Result[(Socket, Socket), String] {
     let near = host.connect_with(n, at, o, Never) ?=> |_| "cannot connect"
     let (take far, _) = host.accept(mut l, Never) ?=> |_| "cannot accept"
     Ok((take near, take far))
 }
 
-fn joined(take t: Task[Result[carrier.Report, String]]) -> Result[carrier.Report, String] waits {
+fn joined(take t: Task[Result[carrier.Report, String]]) -> Result[carrier.Report, String] {
     match task.join(take t) {
         Ok(take r) => take r,
         Error(_) => Error("a peer failed"),
@@ -165,7 +165,7 @@ fn real(
     tasks: Tasks,
     c: scenario.Case,
     load: scenario.Load,
-) -> Result[Ends, String] waits {
+) -> Result[Ends, String] {
     let mut tcp = net.tcp_defaults()
     tcp.notsent_lowat = o.notsent
     let (
@@ -233,7 +233,7 @@ fn alone(
     load: scenario.Load,
     take s: Socket,
     zero_ns: u64,
-) -> Result[carrier.Report, String] waits {
+) -> Result[carrier.Report, String] {
     let job = carrier.Job(
         client: !o.serve,
         socket: take s,
@@ -259,7 +259,7 @@ fn served(
     tasks: Tasks,
     proc: Dir,
     load: scenario.Load,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut tcp = net.tcp_defaults()
     tcp.notsent_lowat = o.notsent
     let (take l, _) = host.listen_with(n, at, 8, tcp) ?=> |_| "cannot listen"
@@ -302,7 +302,7 @@ fn apart(
     d: Dir,
     proc: Dir,
     load: scenario.Load,
-) -> Result[Ends, String] waits {
+) -> Result[Ends, String] {
     let mut tcp = net.tcp_defaults()
     tcp.notsent_lowat = o.notsent
     let control = host.connect_with(n, at, tcp, Never) ?=> |_| "cannot connect"
@@ -361,7 +361,7 @@ fn counted(
     name: String,
     clock: Clock,
     take ways: List[capture.Way],
-) -> Result[capture.Packets, String] waits {
+) -> Result[capture.Packets, String] {
     let mut f = host.open(d, name, Read) ?=> |_| "cannot open \(name)"
     let mut reader = capture.reader(take ways)
     let stop = host.mono_ns(clock) + 5 * SECOND
@@ -414,7 +414,7 @@ fn refusal(take r: scenario.Refusal) -> Stop {
     }
 }
 
-fn run(a: Args, n: Net, clock: Clock, tasks: Tasks, d: Dir, proc: Dir) -> Result[(), Stop] waits {
+fn run(a: Args, n: Net, clock: Clock, tasks: Tasks, d: Dir, proc: Dir) -> Result[(), Stop] {
     let o = options(a) ?=> Usage
     let raw = read_file(d, o.scenario) ?=> Usage
     let Ok(text) = string.from_utf8(clone(raw)) else {
@@ -475,7 +475,7 @@ pub fn main(
     err: Stderr,
     d: Dir,
     proc: Dir,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let (status, text) = match run(a, n, clock, tasks, d, proc) {
         Ok(()) => return Ok(()),
         Error(Usage(take why)) => (USAGE, take why),

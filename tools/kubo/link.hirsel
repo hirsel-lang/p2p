@@ -62,12 +62,12 @@ pub fn why(e: p2p.yamux.Error) -> String {
     }
 }
 
-fn write(mut h: Raw, data: Bytes) -> Result[(), String] waits {
+fn write(mut h: Raw, data: Bytes) -> Result[(), String] {
     std.net.send_all(mut h.w, data, b"", h.until) ?=> |_| "the handshake cannot send"
     Ok(())
 }
 
-fn more(mut h: Raw) -> Result[(), String] waits {
+fn more(mut h: Raw) -> Result[(), String] {
     list.reserve(mut h.left, 4096)
     let n = host.recv_bounded(mut h.r, mut h.left, 4096, h.until)
         ?=> |e| "the handshake cannot receive: \(net_why(e))"
@@ -81,7 +81,7 @@ fn consume(mut h: Raw, n: u64) {
     h.left = clone(list.slice(h.left, n, list.len(h.left)))
 }
 
-fn choose(mut h: Raw, dialer: bool, protocol: String) -> Result[(), String] waits {
+fn choose(mut h: Raw, dialer: bool, protocol: String) -> Result[(), String] {
     let mut out: Bytes = []
     let mut s = p2p.multistream.start(dialer, [clone(protocol)], mut out)
         ?=> |_| "cannot offer \(protocol)"
@@ -117,7 +117,7 @@ fn part(raw: Bytes, tag: u8, mut at: u64) -> Result[Bytes, String] {
 }
 
 /// Swaps `/plaintext/2.0.0` identities and returns the peer's ID.
-fn exchange(mut h: Raw, me: Identity) -> Result[Bytes, String] waits {
+fn exchange(mut h: Raw, me: Identity) -> Result[Bytes, String] {
     let mut body: Bytes = [10]
     bytebuf.append_uleb(mut body, list.len(me.id))
     list.append(mut body, me.id)
@@ -154,7 +154,7 @@ pub fn start(
     slots: u64,
     budget: u64,
     until: Until,
-) -> Result[Link, String] waits {
+) -> Result[Link, String] {
     let (take r, take w) = net.split(take s)
     let mut h = Raw(r: take r, w: take w, left: [], until)
     choose(mut h, dialer, "/plaintext/2.0.0")?
@@ -194,7 +194,7 @@ fn arrive(mut l: Link, data: Bytes) -> Result[(), String] {
 }
 
 /// Moves what the socket and the engine have now. Waits for the peer if told to and nothing moved.
-pub fn turn(mut l: Link, wait: bool) -> Result[(), String] waits {
+pub fn turn(mut l: Link, wait: bool) -> Result[(), String] {
     let mut moved = false
     if let Ok(i) = host.shared_info(l.shared, KEY) {
         p2p.yamux.path(mut l.c, i.rtt_us, option.unwrap_or(i.min_rtt_us, 0))

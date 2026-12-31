@@ -41,21 +41,21 @@ type EndpointJob: send {
 
 fn release_write(take w: WriteHalf) {}
 
-fn exact(mut io: PeerLink, size: u64) -> Bytes waits {
+fn exact(mut io: PeerLink, size: u64) -> Bytes {
     let mut buf: Bytes = list.with_capacity(size)
     assert(result.unwrap(std.net.read_exact(mut io.r, mut buf, size, io.until)))
     take buf
 }
 
-fn expect(mut io: PeerLink, data: Bytes) waits {
+fn expect(mut io: PeerLink, data: Bytes) {
     assert(exact(mut io, list.len(data)) == data)
 }
 
-fn send_all(mut io: PeerLink, data: Bytes) waits {
+fn send_all(mut io: PeerLink, data: Bytes) {
     result.unwrap(std.net.send_all(mut io.w, data, b"", io.until))
 }
 
-fn split(mut io: PeerLink, data: Bytes) waits {
+fn split(mut io: PeerLink, data: Bytes) {
     for i in 0u64 .. list.len(data) {
         send_all(mut io, list.slice(data, i, i + 1))
     }
@@ -93,7 +93,7 @@ fn token(text: Bytes) -> Bytes {
     sized(cat(text, b"\n"))
 }
 
-fn negotiate(mut io: PeerLink, dialer: bool, protocol: Bytes, payload: Bytes) waits {
+fn negotiate(mut io: PeerLink, dialer: bool, protocol: Bytes, payload: Bytes) {
     let listing = token(token(protocol))
     let head = if list.len(payload) < 5 {
         list.len(payload)
@@ -174,13 +174,13 @@ fn ids(dialer: bool) -> (u32, u32) {
     }
 }
 
-fn peer_multistream(mut io: PeerLink, dialer: bool) -> Bytes waits {
+fn peer_multistream(mut io: PeerLink, dialer: bool) -> Bytes {
     negotiate(mut io, dialer, string.as_bytes(MUX), frame(KEEPALIVE, SYN, 0, 0xFE12AB34))
     expect(mut io, frame(KEEPALIVE, ACK, 0, 0xFE12AB34))
     []
 }
 
-fn peer_ping(mut io: PeerLink, dialer: bool) -> Bytes waits {
+fn peer_ping(mut io: PeerLink, dialer: bool) -> Bytes {
     if dialer {
         let mut challenge: Bytes = list.with_capacity(32)
         for i in 0u64 .. 32 {
@@ -197,7 +197,7 @@ fn peer_ping(mut io: PeerLink, dialer: bool) -> Bytes waits {
     []
 }
 
-fn peer_identify(mut io: PeerLink, dialer: bool) -> Bytes waits {
+fn peer_identify(mut io: PeerLink, dialer: bool) -> Bytes {
     let protocols = cat(field(3, string.as_bytes(PING)), field(3, string.as_bytes(IDENTIFY)))
     if dialer {
         negotiate(mut io, true, string.as_bytes(IDENTIFY), b"")
@@ -227,12 +227,12 @@ fn peer_identify(mut io: PeerLink, dialer: bool) -> Bytes waits {
     sized(cat(first, body))
 }
 
-fn peer_wrong_peer(mut io: PeerLink, dialer: bool) -> Bytes waits {
+fn peer_wrong_peer(mut io: PeerLink, dialer: bool) -> Bytes {
     negotiate(mut io, dialer, string.as_bytes(IDENTIFY), sized(field(1, key(other_raw()))))
     []
 }
 
-fn peer_interleave(mut io: PeerLink, dialer: bool) -> Bytes waits {
+fn peer_interleave(mut io: PeerLink, dialer: bool) -> Bytes {
     let (a, remote) = ids(dialer)
     let b = a + 2
     expect(mut io, frame(UPDATE, SYN, remote, 0))
@@ -261,7 +261,7 @@ fn peer_interleave(mut io: PeerLink, dialer: bool) -> Bytes waits {
     []
 }
 
-fn peer_window(mut io: PeerLink, dialer: bool) -> Bytes waits {
+fn peer_window(mut io: PeerLink, dialer: bool) -> Bytes {
     let (_, stream) = ids(dialer)
     expect(mut io, frame(UPDATE, SYN, stream, 0))
     split(mut io, frame(UPDATE, ACK, stream, 0))
@@ -283,7 +283,7 @@ fn peer_window(mut io: PeerLink, dialer: bool) -> Bytes waits {
     []
 }
 
-fn peer_go_away(mut io: PeerLink, dialer: bool) -> Bytes waits {
+fn peer_go_away(mut io: PeerLink, dialer: bool) -> Bytes {
     let (local, live) = ids(dialer)
     let pending = live + 2
     expect(mut io, cat(frame(UPDATE, SYN, live, 0), frame(UPDATE, SYN, pending, 0)))
@@ -301,7 +301,7 @@ fn peer_go_away(mut io: PeerLink, dialer: bool) -> Bytes waits {
     []
 }
 
-fn peer_invalid(mut io: PeerLink, dialer: bool, name: String) -> Bytes waits {
+fn peer_invalid(mut io: PeerLink, dialer: bool, name: String) -> Bytes {
     let (local, remote) = ids(dialer)
     let bad = if name == "overflow" {
         expect(mut io, frame(UPDATE, SYN, remote, 0))
@@ -320,7 +320,7 @@ fn peer_invalid(mut io: PeerLink, dialer: bool, name: String) -> Bytes waits {
     []
 }
 
-fn peer_noise_size(mut io: PeerLink) -> Bytes waits {
+fn peer_noise_size(mut io: PeerLink) -> Bytes {
     let mut body: Bytes = list.with_capacity(65536)
     for _ in 0u64 .. 256 {
         for b in 0u64 .. 256 {
@@ -333,7 +333,7 @@ fn peer_noise_size(mut io: PeerLink) -> Bytes waits {
     []
 }
 
-fn run_endpoint_task(take job: EndpointJob) -> Bytes waits {
+fn run_endpoint_task(take job: EndpointJob) -> Bytes {
     let EndpointJob(listener: take maybe_l, net: n, addr, name, client, until) = take job
     let socket = match take maybe_l {
         Some(take l) => {
@@ -346,7 +346,7 @@ fn run_endpoint_task(take job: EndpointJob) -> Bytes waits {
     endpoint.run(take socket, name, client, until)
 }
 
-fn run_case(tasks: Tasks, n: Net, clock: Clock, name: String, dialer: bool) waits {
+fn run_case(tasks: Tasks, n: Net, clock: Clock, name: String, dialer: bool) {
     let until: Until = At(clock, host.mono_ns(clock) + 10000000000)
     let (take bound_l, bound) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
     let (take child, take conn) = if dialer {
@@ -416,13 +416,13 @@ fn run_case(tasks: Tasks, n: Net, clock: Clock, name: String, dialer: bool) wait
 }
 
 @test
-fn multistream_loopback(tasks: Tasks, n: Net, clock: Clock) waits {
+fn multistream_loopback(tasks: Tasks, n: Net, clock: Clock) {
     run_case(tasks, n, clock, "multistream", true)
     run_case(tasks, n, clock, "multistream", false)
 }
 
 @test
-fn yamux_loopback(tasks: Tasks, n: Net, clock: Clock) waits {
+fn yamux_loopback(tasks: Tasks, n: Net, clock: Clock) {
     for name in ["interleave", "window", "go_away"] {
         run_case(tasks, n, clock, name, true)
         run_case(tasks, n, clock, name, false)
@@ -430,19 +430,19 @@ fn yamux_loopback(tasks: Tasks, n: Net, clock: Clock) waits {
 }
 
 @test
-fn ping_loopback(tasks: Tasks, n: Net, clock: Clock) waits {
+fn ping_loopback(tasks: Tasks, n: Net, clock: Clock) {
     run_case(tasks, n, clock, "ping", true)
     run_case(tasks, n, clock, "ping", false)
 }
 
 @test
-fn identify_loopback(tasks: Tasks, n: Net, clock: Clock) waits {
+fn identify_loopback(tasks: Tasks, n: Net, clock: Clock) {
     run_case(tasks, n, clock, "identify", true)
     run_case(tasks, n, clock, "identify", false)
 }
 
 @test
-fn negative_loopback(tasks: Tasks, n: Net, clock: Clock) waits {
+fn negative_loopback(tasks: Tasks, n: Net, clock: Clock) {
     run_case(tasks, n, clock, "wrong_peer", false)
     for name in ["noise_size", "version", "parity", "overflow", "credit"] {
         run_case(tasks, n, clock, name, true)

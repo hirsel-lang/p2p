@@ -8,7 +8,7 @@ type Link: send {
     fragment: u64,
 }
 
-fn serve(take link: Link) waits {
+fn serve(take link: Link) {
     let Link(
         port: take port,
         network,
@@ -27,13 +27,13 @@ fn serve(take link: Link) waits {
     let _ = std.sim.net.serve(tasks, network, sim, mut plan, clock, take port)
 }
 
-fn tick(take initial: std.sim.world.World) waits {
+fn tick(take initial: std.sim.world.World) {
     let mut world = take initial
     std.sim.world.run(mut world)
 }
 
 @test
-fn fragmented_tcp(tasks: Tasks) waits {
+fn fragmented_tcp(tasks: Tasks) {
     let (take initial, clock) = std.sim.world.new(12, 0, 0)
     let mut world = take initial
     let plan = std.sim.world.detach(mut world)
@@ -148,7 +148,7 @@ resource type Writing grant bytes 65536 {
 }
 
 /// Waits in the middle of the first body until the fault ends the write.
-fn interrupted(take w: Writer) -> Result[(), String] waits {
+fn interrupted(take w: Writer) -> Result[(), String] {
     let Writer(output: take output, until, report: take report) = take w
     let (take c, sent, queued) = busy()
     let mut writing = result
@@ -175,7 +175,7 @@ fn check_lost(
     until: Until,
     sent: u32,
     queued: u32,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     if yamux.poll_output(mut c) != None || tcp.flush(mut c, mut output, until) != Ok(()) {
         return Error("output follows a partial frame")
     }
@@ -191,7 +191,7 @@ fn check_lost(
     Ok(())
 }
 
-fn cut_write(take input: std.prop.Case[Cut, ()]) -> Result[(), String] waits {
+fn cut_write(take input: std.prop.Case[Cut, ()]) -> Result[(), String] {
     let tasks = input.tasks
     let cut = input.value
     let (take initial, clock) = std.sim.world.new(input.world_seed, 0, 0)
@@ -293,7 +293,7 @@ fn cut_write(take input: std.prop.Case[Cut, ()]) -> Result[(), String] waits {
 }
 
 @test
-fn a_waiting_write_ends_with_its_connection(tasks: Tasks) -> Result[(), ()] waits {
+fn a_waiting_write_ends_with_its_connection(tasks: Tasks) -> Result[(), ()] {
     let mut c = std.prop.config()
     c.cases = 40
     c.case_bytes = 12582912
@@ -351,7 +351,7 @@ type Answer: send + plain {
 }
 
 /// Reads, answers and releases all it can each time input has come, until the client leaves.
-fn answers(take end: End) -> Result[(), String] waits {
+fn answers(take end: End) -> Result[(), String] {
     let End(input: take input, output: take output, calls, until) = take end
     let mut input = take input
     let mut output = take output
@@ -439,7 +439,7 @@ type Sent: send + plain {
 }
 
 /// Opens every call at once, so most wait for a place that an earlier one leaves.
-fn asks(take end: End) -> Result[(), String] waits {
+fn asks(take end: End) -> Result[(), String] {
     let End(input: take input, output: take output, calls, until) = take end
     let mut input = take input
     let mut output = take output
@@ -533,7 +533,7 @@ fn asks(take end: End) -> Result[(), String] waits {
     Ok(())
 }
 
-fn followed(take input: std.prop.Case[Calls, ()]) -> Result[(), String] waits {
+fn followed(take input: std.prop.Case[Calls, ()]) -> Result[(), String] {
     let tasks = input.tasks
     let calls = input.value
     let (take initial, clock) = std.sim.world.new(input.world_seed, 0, 0)
@@ -593,7 +593,7 @@ fn followed(take input: std.prop.Case[Calls, ()]) -> Result[(), String] waits {
 /// The peer opens a stream as soon as its own last frame has ended another. Both ends have sent
 /// all by then, so the new stream has a place whatever the application here has yet to do.
 @test
-fn a_stream_behind_an_ended_one_has_a_place(tasks: Tasks) -> Result[(), ()] waits {
+fn a_stream_behind_an_ended_one_has_a_place(tasks: Tasks) -> Result[(), ()] {
     let mut c = std.prop.config()
     c.cases = 40
     c.case_bytes = 12582912

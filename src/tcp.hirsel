@@ -9,7 +9,7 @@ pub fn flush(
     mut c: yamux.Connection,
     mut w: WriteHalf,
     until: Until,
-) -> Result[(), yamux.Error] waits {
+) -> Result[(), yamux.Error] {
     while let Some(data) = yamux.poll_output(mut c) {
         if result.is_err(std.net.send_all(mut w, data, b"", until)) {
             return Error(lost(mut c))
@@ -19,7 +19,7 @@ pub fn flush(
 }
 
 /// The kernel's round trips decide how far windows grow. A carrier that has none just gets no growth.
-fn measure(mut c: yamux.Connection, r: ReadHalf) waits {
+fn measure(mut c: yamux.Connection, r: ReadHalf) {
     if let Ok(i) = net.read_info(r) {
         yamux.path(mut c, i.rtt_us, option.unwrap_or(i.min_rtt_us, 0))
     }
@@ -30,7 +30,7 @@ pub fn pump(
     mut r: ReadHalf,
     mut w: WriteHalf,
     until: Until,
-) -> Result[(), yamux.Error] waits {
+) -> Result[(), yamux.Error] {
     flush(mut c, mut w, until)?
     let mut input: Bytes = list.with_capacity(16384)
     match host.recv_bounded(mut r, mut input, 16384, until) {

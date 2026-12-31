@@ -462,7 +462,7 @@ pub fn abandon(mut w: World, i: u64, code: u32) -> Result[(), String] {
 }
 
 /// Lets every stream act once, then moves bytes.
-pub fn step(mut w: World) -> Result[(), String] waits {
+pub fn step(mut w: World) -> Result[(), String] {
     let mut moved = adopt(mut w)?
     for i in 0u64 .. list.len(w.bulks) {
         moved = step_bulk(mut w.l, mut w.bulks[i])? || moved
