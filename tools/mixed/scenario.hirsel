@@ -35,7 +35,7 @@ pub type Phase: codec {
 pub type Action: codec {
     at_ms: Option[u64],
     after: Option[String],
-    @wire("do") act: String,
+    act: String,
     stream: String,
     sender: Option[String],
     count: Option[u64],
@@ -89,8 +89,12 @@ const MS: u64 = 1000000
 /// The most streams one Yamux connection holds, and so the default.
 const MOST: u64 = 256
 
+const SCENARIO_PLAN: std.json.Plan[
+    File,
+] = std.json.checked::[File](Declared, [Rename(owner: "Action", member: "act", external: "do")])
+
 pub fn parse(text: String) -> Result[File, String] {
-    let format: std.json.Format[File] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let format: std.json.Format[File] = result.unwrap(std.json.mapped(IgnoreUnknown, SCENARIO_PLAN))
     match std.json.from_string(format, text, 16777216) {
         Ok(take f) => if f.schema == "hirsel.perf.mixed/1" {
             Ok(take f)
