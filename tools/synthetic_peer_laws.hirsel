@@ -346,7 +346,42 @@ fn run_endpoint_task(take job: EndpointJob) -> Bytes {
     endpoint.run(take socket, name, client, until)
 }
 
-fn run_case(tasks: Tasks, n: Net, clock: Clock, name: String, dialer: bool) {
+type SimLink: send {
+    port: Served[NetOp],
+    network: Net,
+    tasks: Tasks,
+    clock: Clock,
+    plan: std.sim.world.Plan,
+}
+
+fn serve_sim(take link: SimLink) {
+    let SimLink(port: take port, network, tasks, clock, plan: take initial) = take link
+    let mut plan = take initial
+    let mut sim = std
+        .sim
+        .net
+        .new(std.sim.net.Config(queue_bytes: 524288, fragment_bytes: 16384, latency_ns: 0))
+    std.sim.net.set_source(mut sim, V4(127, 0, 0, 1))
+    let _ = std.sim.net.serve(tasks, network, sim, mut plan, clock, take port)
+}
+
+fn tick_sim(take initial: std.sim.world.World) {
+    let mut world = take initial
+    std.sim.world.run(mut world)
+}
+
+fn run_case(tasks: Tasks, name: String, dialer: bool) {
+    let (take initial, clock) = std.sim.world.new(1, 0, 0)
+    let mut world = take initial
+    let plan = std.sim.world.detach(mut world)
+    let mut ticker = task.spawn(tasks, bytes 65536, take world, tick_sim)
+    let (n, take port) = provide.net(bytes 1048576)
+    let mut service = task.spawn(
+        tasks,
+        bytes 16777216,
+        SimLink(port: take port, network: n, tasks, clock, plan: take plan),
+        serve_sim,
+    )
     let until: Until = At(clock, host.mono_ns(clock) + 10000000000)
     let (take bound_l, bound) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
     let (take child, take conn) = if dialer {
@@ -413,39 +448,43 @@ fn run_case(tasks: Tasks, n: Net, clock: Clock, name: String, dialer: bool) {
     assert(result.unwrap(host.recv_bounded(mut r, mut tail, 1, until)) == 0)
     let got = result.unwrap(task.join(take ep_task))
     assert(got == expected)
+    task.cancel(mut ticker)
+    task.cancel(mut service)
+    let _ = task.join(take service)
+    let _ = task.join(take ticker)
 }
 
 @test
-fn multistream_loopback(tasks: Tasks, n: Net, clock: Clock) {
-    run_case(tasks, n, clock, "multistream", true)
-    run_case(tasks, n, clock, "multistream", false)
+fn multistream_loopback(tasks: Tasks) {
+    run_case(tasks, "multistream", true)
+    run_case(tasks, "multistream", false)
 }
 
 @test
-fn yamux_loopback(tasks: Tasks, n: Net, clock: Clock) {
+fn yamux_loopback(tasks: Tasks) {
     for name in ["interleave", "window", "go_away"] {
-        run_case(tasks, n, clock, name, true)
-        run_case(tasks, n, clock, name, false)
+        run_case(tasks, name, true)
+        run_case(tasks, name, false)
     }
 }
 
 @test
-fn ping_loopback(tasks: Tasks, n: Net, clock: Clock) {
-    run_case(tasks, n, clock, "ping", true)
-    run_case(tasks, n, clock, "ping", false)
+fn ping_loopback(tasks: Tasks) {
+    run_case(tasks, "ping", true)
+    run_case(tasks, "ping", false)
 }
 
 @test
-fn identify_loopback(tasks: Tasks, n: Net, clock: Clock) {
-    run_case(tasks, n, clock, "identify", true)
-    run_case(tasks, n, clock, "identify", false)
+fn identify_loopback(tasks: Tasks) {
+    run_case(tasks, "identify", true)
+    run_case(tasks, "identify", false)
 }
 
 @test
-fn negative_loopback(tasks: Tasks, n: Net, clock: Clock) {
-    run_case(tasks, n, clock, "wrong_peer", false)
+fn negative_loopback(tasks: Tasks) {
+    run_case(tasks, "wrong_peer", false)
     for name in ["noise_size", "version", "parity", "overflow", "credit"] {
-        run_case(tasks, n, clock, name, true)
-        run_case(tasks, n, clock, name, false)
+        run_case(tasks, name, true)
+        run_case(tasks, name, false)
     }
 }

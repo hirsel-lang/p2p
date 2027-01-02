@@ -31,9 +31,23 @@ type Kubo {
 }
 
 type Call {
-    r: ReadHalf,
-    w: WriteHalf,
+    conn: std.http_client.Connection,
 }
+
+type KuboId: codec + buildable {
+    id: String,
+    agent_version: String,
+}
+
+const KUBO_ID_PLAN: std.json.Plan[
+    KuboId,
+] = std.json.checked::[KuboId](
+    Declared,
+    [
+        Rename(owner: "KuboId", member: "id", external: "ID"),
+        Rename(owner: "KuboId", member: "agent_version", external: "AgentVersion"),
+    ],
+)
 
 fn after(clock: Clock, seconds: u64) -> Until {
     At(clock, host.mono_ns(clock) + seconds * SECOND)
@@ -41,31 +55,37 @@ fn after(clock: Clock, seconds: u64) -> Until {
 
 /// Starts an RPC. Kubo works on it while the caller serves the connection it uses.
 fn call(k: Kubo, path: String) -> Result[Call, String] {
-    let until = after(k.clock, 5)
-    let s = host.connect(k.n, k.api, until)
-        ?=> |e| "cannot reach the RPC address: \(link.net_why(e))"
-    let (take r, take w) = net.split(take s)
-    let mut c = Call(r: take r, w: take w)
-    let text = "POST /api/v0/\(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    std.net.send_all(mut c.w, string.as_bytes(text), b"", until) ?=> |_| "cannot send an RPC"
-    Ok(take c)
+    let connect_deadline = host.mono_ns(k.clock) + 5 * SECOND
+    let mut conn = std.http_client.open(k.n, k.api, "127.0.0.1", k.clock, connect_deadline)
+        ?=> |_| "cannot reach the RPC address"
+    let req = std.http_client.Request(
+        method: "POST",
+        target: "/api/v0/\(path)",
+        headers: [std.http_client.Header(name: "Connection", value: Public(b"close"))],
+        body: Fixed(0),
+    )
+    let rpc_deadline = host.mono_ns(k.clock) + 30 * SECOND
+    std.http_client.start(mut conn, req, rpc_deadline) ?=> |_| "cannot send an RPC"
+    Ok(Call(conn: take conn))
 }
 
-fn answer(k: Kubo, take c: Call) -> Result[String, String] {
-    let mut c = take c
+fn answer(take c: Call) -> Result[String, String] {
+    let Call(conn: take initial) = take c
+    let mut conn = take initial
+    std.http_client.finish_request(mut conn, 1048576) ?=> |_| "an RPC did not answer"
+    let status = std.http_client.status(std.http_client.head(conn))
     let mut raw: Bytes = []
-    let until = after(k.clock, 10)
     loop {
         list.reserve(mut raw, 65536)
-        let n = host.recv_bounded(mut c.r, mut raw, 65536, until)
-            ?=> |e| "an RPC did not answer: \(link.net_why(e))"
+        let n = std.http_client.read(mut conn, mut raw) ?=> |_| "an RPC did not answer"
         if n == 0 {
             break
         }
     }
+    std.http_client.close(take conn)
     let text = string.from_utf8(take raw) ?=> |_| "an RPC answered with bytes"
-    if !string.starts_with(text, "HTTP/1.1 200") {
-        return Error("an RPC failed: \(text)")
+    if status != 200 {
+        return Error("an RPC failed (\(status)): \(text)")
     }
     Ok(take text)
 }
@@ -80,16 +100,13 @@ fn count(text: String, what: String) -> u64 {
     n
 }
 
-fn value(text: String, name: String) -> Result[String, String] {
-    let mark = "\"\(name)\":\""
-    let Some(i) = string.find(text, 0, mark) else {
-        return Error("the RPC answer has no \(name)")
-    }
-    let start = i + string.byte_len(mark)
-    let Some(end) = string.find(text, start, "\"") else {
-        return Error("the RPC answer has no \(name)")
-    }
-    Ok(string.from(string.slice(text, start, end)))
+fn parse_id(text: String) -> Result[KuboId, String] {
+    let format: std.json.Format[
+        KuboId,
+    ] = result.unwrap(std.json.mapped(IgnoreUnknown, KUBO_ID_PLAN))
+    let parsed = std.json.from_string(format, text, 1048576)
+        ?=> |_| "the RPC answer has no ID or AgentVersion"
+    Ok(take parsed)
 }
 
 fn wait_quiet(mut w: streams.World, bulks: List[u64]) -> Result[(), String] {
@@ -240,7 +257,7 @@ fn opened_by_kubo(k: Kubo, mut w: streams.World, me: String) -> Result[(), Strin
         }
     }
     while let Some(take c) = list.pop(mut calls) {
-        let text = answer(k, take c)?
+        let text = answer(take c)?
         if count(text, "\"Success\":false") != 0 || count(text, "Average latency") != 1 {
             return Error("Kubo reports a failed ping: \(text)")
         }
@@ -286,7 +303,7 @@ fn leave(k: Kubo, mut w: streams.World, me: String, ours: bool) -> Result[(), St
         link.turn(mut w.l, true)?
     }
     if let Some(take c) = replace(mut pending, None) {
-        let _ = answer(k, take c)?
+        let _ = answer(take c)?
     }
     p2p.yamux.disconnect(mut w.l.c) ?=> |e| "the engine ended \(link.why(e))"
     Ok(())
@@ -343,7 +360,7 @@ fn session(k: Kubo, r: Random, out: Stdout, run: Run) -> Result[(), String] {
         streams.step(mut w) ?=> |e| "Kubo's identify: \(e)"
     }
     if let Some(take c) = dial {
-        let _ = answer(k, take c)?
+        let _ = answer(take c)?
     }
     if run.we_close {
         stall(mut w) ?=> |e| "stalled stream: \(e)"
@@ -396,9 +413,10 @@ fn run(n: Net, argv: Args, out: Stdout, clock: Clock, r: Random) -> Result[(), S
         id: [],
         agent: "",
     )
-    let about = answer(k, call(k, "id")?)?
-    k.id = p2p.peer_id.parse(value(about, "ID")?) ?=> |_| "Kubo's peer ID is not valid"
-    k.agent = value(about, "AgentVersion")?
+    let about = answer(call(k, "id")?)?
+    let KuboId(id: take peer_id, agent_version: take agent_version) = parse_id(about)?
+    k.id = p2p.peer_id.parse(peer_id) ?=> |_| "Kubo's peer ID is not valid"
+    k.agent = take agent_version
     let _ = stdout.write(out, "\(LABEL): peer \(k.agent)\n")
     for we_close in [true, false] {
         session(k, r, out, Run(we_dial, we_close))?

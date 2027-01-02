@@ -133,12 +133,7 @@ fn write_file(d: Dir, name: String, text: String) -> Result[(), String] {
     Ok(())
 }
 
-fn pair(
-    n: Net,
-    mut l: Listener,
-    at: Addr,
-    o: TcpOptions,
-) -> Result[(Socket, Socket), String] {
+fn pair(n: Net, mut l: Listener, at: Addr, o: TcpOptions) -> Result[(Socket, Socket), String] {
     let near = host.connect_with(n, at, o, Never) ?=> |_| "cannot connect"
     let (take far, _) = host.accept(mut l, Never) ?=> |_| "cannot accept"
     Ok((take near, take far))
